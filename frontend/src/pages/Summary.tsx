@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 
 import AppNav from '../components/AppNav'
+import { AudioButton } from '../components/AudioButton'
 import { api, articleExportUrl, downloadExport } from '../lib/api'
 import { displayPhonetic, phoneticNote } from '../lib/phonetic'
 import type { GrammarPoint } from '../lib/types'
@@ -136,7 +137,7 @@ export default function SummaryPage() {
               生词表
               <span className="er-muted ml-2 font-normal">{stats?.words ?? 0} 词</span>
             </h2>
-            <div className="mt-2.5 overflow-hidden rounded-lg border" style={{ borderColor: 'var(--rule)' }}>
+            <div className="mt-2.5 overflow-x-auto rounded-lg border" style={{ borderColor: 'var(--rule)' }}>
               {data.words.length === 0 ? (
                 <p className="er-muted p-3.5 text-sm">
                   本篇还没有生词 —— 在正文里划几个词就会自动收录。
@@ -170,10 +171,19 @@ export default function SummaryPage() {
                           className="whitespace-nowrap px-3 py-2 align-top font-serif"
                           style={{ color: 'var(--link)' }}
                         >
-                          {displayPhonetic(w.phonetic) || '——'}
-                          {phoneticNote(w.lemma, w.phonetic_of) ? (
-                            <span className="er-muted ml-1 text-[10px]">← {w.phonetic_of}</span>
-                          ) : null}
+                          <div className="flex items-center gap-1.5">
+                            <span>
+                              {displayPhonetic(w.phonetic) || '——'}
+                              {phoneticNote(w.lemma, w.phonetic_of) ? (
+                                <span className="er-muted ml-1 text-[10px]">← {w.phonetic_of}</span>
+                              ) : null}
+                            </span>
+                            <AudioButton
+                              word={w.phonetic_of || w.lemma}
+                              accent={w.phonetic_uk && !w.phonetic_us ? 'uk' : 'us'}
+                              compact
+                            />
+                          </div>
                         </td>
                         <td className="px-3 py-2 align-top" style={{ color: 'var(--ink-soft)' }}>
                           {w.pos || '——'}
