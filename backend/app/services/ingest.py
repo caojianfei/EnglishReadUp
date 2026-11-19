@@ -355,6 +355,8 @@ def delete_article(article_id: int) -> bool:
         return False
     with tx() as conn:
         conn.execute("DELETE FROM fts_blocks WHERE article_id = ?", (article_id,))
+        conn.execute("DELETE FROM fts_ai WHERE ai_log_id IN (SELECT id FROM ai_logs WHERE article_id = ?)",
+                     (article_id,))
         conn.execute("DELETE FROM articles WHERE id = ?", (article_id,))
     # 文件系统清理（raw + assets）
     for p in (settings.raw_dir / f"{article_id}.html",):

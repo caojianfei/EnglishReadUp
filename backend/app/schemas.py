@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 from urllib.parse import urlparse
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -294,21 +295,26 @@ class AiResultOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class AiStreamIn(BaseModel):
-    """SSE 版的一次 AI 调用（M5）。
-
-    现在只有一种任务【解析】（explain）—— 划词查词典已经不再经过模型。
-    `kind` 保留着是为了历史记录与 `ai.PROMPTS` 的校验口径统一，
-    将来要加任务时在那里加，这里跟着改。
-    """
-
+class AiStreamIn(SegmentIn):
     kind: str = Field(description="explain（界面上的【解析】）")
-    article_id: int
-    text: str = Field(min_length=1, max_length=6000)
-    block_id: int | None = None
-    context: str | None = Field(default=None, max_length=4000)
-    highlight_id: int | None = None
-    force: bool = False
+
+
+class FollowUpIn(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    request_id: UUID
+    after_log_id: int | None = None
+
+
+class FollowUpTurnOut(BaseModel):
+    id: int
+    question: str
+    answer: str
+    created_at: str
+
+
+class FollowUpHistoryOut(BaseModel):
+    items: list[FollowUpTurnOut]
+    pending: bool
 
 
 class AiLogOut(BaseModel):
@@ -319,6 +325,7 @@ class AiLogOut(BaseModel):
     prompt_version: str
     model: str
     input_text: str
+    selection_text: str | None = None
     result: dict[str, Any]
     tokens_in: int | None = None
     tokens_out: int | None = None

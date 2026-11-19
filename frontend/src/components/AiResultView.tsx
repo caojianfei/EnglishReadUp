@@ -356,36 +356,7 @@ function ParseView({ r }: { r: ExplainResult }) {
 
       {r.grammar_points.length ? (
         <Section title="语法要点">
-          <ul className="space-y-3">
-            {r.grammar_points.map((p, i) => (
-              <li
-                key={i}
-                className="rounded p-2.5"
-                style={{ background: C.panel, border: `1px solid ${C.rule}` }}
-              >
-                <div className="mb-1 flex flex-wrap items-center gap-2">
-                  <Chip tone="accent">{p.category || '语法'}</Chip>
-                  <span className="text-sm font-medium" style={{ color: C.ink }}>
-                    {p.pattern}
-                  </span>
-                </div>
-                <p className="text-sm leading-relaxed">{p.explain_cn}</p>
-                {p.evidence ? (
-                  <p
-                    className="mt-1.5 font-serif text-xs"
-                    style={{ color: C.soft, borderLeft: `2px solid ${C.rule}`, paddingLeft: 8 }}
-                  >
-                    {p.evidence}
-                  </p>
-                ) : null}
-                {p.similar.length ? (
-                  <p className="mt-1 text-xs" style={{ color: C.faint }}>
-                    同类：{p.similar.join(' / ')}
-                  </p>
-                ) : null}
-              </li>
-            ))}
-          </ul>
+          <GrammarPointList points={r.grammar_points} />
         </Section>
       ) : null}
     </div>
@@ -498,8 +469,88 @@ function LegacyExplainView({ r }: { r: LegacyExplainResult }) {
   )
 }
 
+function GrammarPointList({ points }: { points: ExplainResult['grammar_points'] }) {
+  return (
+    <ul className="space-y-3">
+      {points.map((p, i) => (
+        <li
+          key={i}
+          className="rounded p-2.5"
+          style={{ background: C.panel, border: `1px solid ${C.rule}` }}
+        >
+          <div className="mb-1 flex flex-wrap items-center gap-2">
+            <Chip tone="accent">{p.category || '语法'}</Chip>
+            <span className="text-sm font-medium" style={{ color: C.ink }}>
+              {p.pattern}
+            </span>
+          </div>
+          <p className="text-sm leading-relaxed">{p.explain_cn}</p>
+          {p.evidence ? (
+            <p
+              className="mt-1.5 font-serif text-xs"
+              style={{ color: C.soft, borderLeft: `2px solid ${C.rule}`, paddingLeft: 8 }}
+            >
+              {p.evidence}
+            </p>
+          ) : null}
+          {p.similar.length ? (
+            <p className="mt-1 text-xs" style={{ color: C.faint }}>
+              同类：{p.similar.join(' / ')}
+            </p>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+export function hasReading(r: unknown): r is ExplainResult & { reading: NonNullable<ExplainResult['reading']> } {
+  const units = (r as ExplainResult | null)?.reading?.units
+  return Array.isArray(units) && units.length > 0
+}
+
+function ReadingView({ r }: { r: ExplainResult & { reading: NonNullable<ExplainResult['reading']> } }) {
+  const { paragraph_link_cn: relation, units } = r.reading
+  return (
+    <div data-testid="parse-result" className="space-y-4">
+      {relation ? <p className="text-sm leading-relaxed" data-testid="reading-relation">{relation}</p> : null}
+      <Section title={relation || units.length > 1 ? '重点句' : '原文怎么读'}>
+        <div className="space-y-4" data-testid="reading-guide">
+          {units.map((unit, index) => (
+            <article key={index} className="space-y-2">
+              <p className="rounded-md px-3 py-2 font-serif text-sm leading-relaxed"
+                style={{ background: C.panel, border: `1px solid ${C.rule}` }}>
+                {unit.text}
+              </p>
+              <ol className="ml-5 list-decimal space-y-2.5 text-sm leading-relaxed">
+                {unit.steps.map((step, i) => (
+                  <li key={i} className="pl-1">
+                    <span className="block font-serif font-semibold" style={{ color: C.link }}>{step.quote}</span>
+                    <span>{step.explanation_cn}</span>
+                  </li>
+                ))}
+              </ol>
+            </article>
+          ))}
+        </div>
+      </Section>
+      <details open className="rounded-md border px-3 py-2 text-sm" style={{ borderColor: C.rule }}>
+        <summary className="cursor-pointer font-medium">译文</summary>
+        <p className="mt-2 whitespace-pre-wrap font-serif leading-relaxed">{r.translation}</p>
+      </details>
+      {r.grammar_points.length ? (
+        <details open className="rounded-md border px-3 py-2 text-sm" style={{ borderColor: C.rule }}>
+          <summary className="mb-1 cursor-pointer font-medium">语法要点</summary>
+          <GrammarPointList points={r.grammar_points} />
+        </details>
+      ) : null}
+    </div>
+  )
+}
+
 function ExplainView({ r }: { r: ExplainResult | LegacyExplainResult }) {
   if (isLegacyExplain(r)) return <LegacyExplainView r={r} />
+  if (hasReading(r)) return <ReadingView r={r} />
   return <ParseView r={r} />
 }
 
@@ -590,6 +641,7 @@ export default function AiResultView({
 export const AI_LABEL: Record<AiPromptType, string> = {
   dict: '划词释义',
   explain: '解析',
+  follow_up: '追问',
   translate: '翻译',
   grammar: '语法点',
 }

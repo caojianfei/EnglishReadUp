@@ -291,6 +291,14 @@ def main() -> None:
             print(f"    → 附加成分 {len(got['parts'])} 条 / 短语 {len(got['key_phrases'])} 条"
                   f" / 语法要点 {len(got['grammar_points'])} 条 / 难度 {got['difficulty']}")
             check(bool(got["translation"]), "有译文")
+            units = got.get("reading", {}).get("units", [])
+            normalize = lambda text: " ".join(text.split())
+            check(bool(units) and all(
+                normalize(unit["text"]) in normalize(seg_h["surface"]) and unit["steps"]
+                and all(normalize(step["quote"]) in normalize(unit["text"])
+                        and step["explanation_cn"] for step in unit["steps"])
+                for unit in units
+            ), "有可对照原文的阅读步骤")
             check(bool(got["skeleton"]) or bool(got["parts"]),
                   "有主干或附加成分拆解（长难句的重点）")
             check(all(p.get("text") and p.get("attach") for p in got["parts"]),
@@ -404,7 +412,7 @@ def main() -> None:
             total_before = c.get("/api/ai/logs", params={"article_id": aid, "limit": 200}).json()["total"]
             stats_before = c.get("/api/ai/stats").json()["ai_logs"]
             d = c.delete(f"/api/ai/logs/{victim['id']}")
-            check(d.status_code == 204, "删掉一条解析记录",
+            check(d.status_code == 200 and d.json().get("ok"), "删掉一条解析记录",
                   f"#{victim['id']} {victim['prompt_type']}")
             after = c.get("/api/ai/logs", params={"article_id": aid, "limit": 200}).json()
             check(all(l["id"] != victim["id"] for l in after["items"]), "记录从列表消失")

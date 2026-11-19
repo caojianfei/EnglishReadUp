@@ -13,7 +13,7 @@
  * 心跳是 SSE 注释帧（`: ping`），按协议忽略即可。
  */
 
-import type { AiResponse, AiTaskType } from './types'
+import type { AiResponse, AiTaskType, FollowUpTurn } from './types'
 
 export interface AiStreamPayload {
   kind: AiTaskType
@@ -28,7 +28,7 @@ export interface AiStreamPayload {
   force?: boolean
 }
 
-export interface StreamHandlers {
+export interface StreamHandlers<Result = AiResponse> {
   /** 连接建立。附 prompt_version，便于排查「缓存是新是旧」 */
   onOpen?: (info: { kind: string; prompt_version: string }) => void
   /**
@@ -38,7 +38,7 @@ export interface StreamHandlers {
   onDelta?: (text: string) => void
   /** 上游重试了，请清空已显示的增量，否则两次输出会首尾相接 */
   onReset?: () => void
-  onDone: (resp: AiResponse) => void
+  onDone: (resp: Result) => void
   onError: (status: number, detail: string) => void
 }
 
@@ -80,11 +80,24 @@ function parseFrame(raw: string): Frame | null {
  * 只有网络层异常才 throw —— 调用方对两者的处理不一样（前者进面板，
  * 后者是「连不上后端」）。
  */
-export async function streamAi(
-  payload: AiStreamPayload,
-  h: StreamHandlers,
+export function streamAi(payload: AiStreamPayload, h: StreamHandlers): Promise<void> {
+  return streamRequest('/api/ai/stream', payload, h)
+}
+
+export function streamFollowUp(
+  logId: number,
+  payload: { question: string; request_id: string; after_log_id: number | null },
+  h: StreamHandlers<FollowUpTurn>,
 ): Promise<void> {
-  const res = await fetch('/api/ai/stream', {
+  return streamRequest(`/api/ai/logs/${logId}/follow-ups`, payload, h)
+}
+
+async function streamRequest<Result>(
+  url: string,
+  payload: object,
+  h: StreamHandlers<Result>,
+): Promise<void> {
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify(payload),
@@ -114,7 +127,7 @@ export async function streamAi(
         break
       case 'done':
         settled = true
-        h.onDone(frame.data as AiResponse)
+        h.onDone(frame.data as Result)
         break
       case 'error': {
         settled = true
@@ -131,7 +144,7 @@ export async function streamAi(
     const { value, done } = await reader.read()
     if (done) break
     // 有的中间层会把行尾改成 CRLF，先归一化再找帧分隔
-    buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
     for (;;) {
       const cut = buf.indexOf('\n\n')
       if (cut < 0) break

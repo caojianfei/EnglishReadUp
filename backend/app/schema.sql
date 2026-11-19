@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS ai_logs (
   id             INTEGER PRIMARY KEY,
   article_id     INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
   highlight_id   INTEGER REFERENCES highlights(id) ON DELETE SET NULL,
-  prompt_type    TEXT NOT NULL,       -- 现在只写 explain（划词查词典不再经模型）；dict|translate|grammar|summarize 都是历史类型，旧流水仍要能回看
+  prompt_type    TEXT NOT NULL,       -- explain|follow_up；旧的 dict|translate|grammar|summarize 仍可回看
   prompt_version TEXT NOT NULL,
   model          TEXT NOT NULL,
   input_hash     TEXT NOT NULL,       -- sha1(type|version|model|归一化输入)
@@ -120,6 +120,21 @@ CREATE TABLE IF NOT EXISTS ai_logs (
 CREATE INDEX IF NOT EXISTS idx_ai_hash ON ai_logs(input_hash);
 CREATE INDEX IF NOT EXISTS idx_ai_article ON ai_logs(article_id, id);
 CREATE INDEX IF NOT EXISTS idx_ai_highlight ON ai_logs(highlight_id);
+
+-- 保留选区与周围文字的边界，允许选区本身含有分隔行。
+CREATE TABLE IF NOT EXISTS ai_explain_sources (
+  log_id INTEGER PRIMARY KEY REFERENCES ai_logs(id) ON DELETE CASCADE,
+  selection_length INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_follow_ups (
+  log_id INTEGER PRIMARY KEY REFERENCES ai_logs(id) ON DELETE CASCADE,
+  explain_log_id INTEGER NOT NULL REFERENCES ai_logs(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  UNIQUE(explain_log_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_follow_up_thread ON ai_follow_ups(explain_log_id, log_id);
+
 
 -- 生词本。音标与释义都来自本地词典库（红线 3）—— M10 起划词不再经模型。
 --

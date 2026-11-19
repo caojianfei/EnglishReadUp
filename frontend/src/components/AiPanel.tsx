@@ -1,46 +1,18 @@
-/**
- * 右侧 AI 面板。
- *
- * 等待体验分两层，M5 之后是第二层为主：
- *
- *   1. **阶段文案 + 秒数**（M3）：解析实测要 10~20 秒，单纯转圈会让人
- *      以为卡住了。按已耗时切换文案，把等待变得可解释。
- *   2. **实时增量**（M5，走 SSE）：把模型正在吐的文本直接画出来。
- *      内容是一段拼到一半的 JSON，**不面向阅读**，所以用等宽小字放在一个
- *      可滚动的框里 —— 它的唯一职责是证明「确实在动」。
- *      真结果一到（`done`）就让位给 `AiResultView`，半截 JSON 立刻消失。
- *
- * 宽度可调（M9）：把鼠标放到面板左边框上拖就行。宽度是阅读偏好的一部分
- * （「这台设备怎么显示」），所以照旧只落 localStorage，不进后端。
- */
-
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 
 import { PANEL_DEFAULT_W, clampPanelWidth } from '../lib/prefs'
-import type { AiLog, AiPromptType, AiResponse, AiTaskType } from '../lib/types'
-import AiResultView, { AI_LABEL } from './AiResultView'
+import type { AiLog, AiPromptType, AiResponse } from '../lib/types'
+import AiFollowUps from './AiFollowUps'
+import AiResultView, { AI_LABEL, hasReading } from './AiResultView'
 
-/**
- * 阶段提示。按已耗时推进，纯提示性质。
- *
- * 顺序刻意与解析的产出顺序一致（译文 → 主干 → 附加成分 → 语法要点）：
- * 「只想看意思」的人看到第一句就能判断该不该继续等。
- */
-const STAGES: Record<AiTaskType, string[]> = {
-  dict: ['查词典取音标…', '组织释义…'],
-  explain: ['生成译文…', '拆解主干与附加成分…', '提炼语法要点…'],
-}
-
-/** 历史任务（translate / grammar）没有阶段文案，回落到解析的那套。 */
-function stagesOf(type: AiPromptType): string[] {
-  return (STAGES as Record<string, string[]>)[type] ?? STAGES.explain
-}
+export type AiProgress = 'waiting' | 'thinking' | 'writing'
 
 export interface AiRequest {
   type: AiPromptType
   text: string
   blockId: number | null
+  context?: string
   highlightId: number | null
 }
 
@@ -49,8 +21,7 @@ export default function AiPanel({
   response,
   loading,
   error,
-  partial = '',
-  thinking = false,
+  progress,
   logs,
   activeLogId,
   width,
@@ -64,10 +35,7 @@ export default function AiPanel({
   response: AiResponse | null
   loading: boolean
   error: string | null
-  /** 流式增量（原始 JSON 碎片）。空串表示还没有正文 */
-  partial?: string
-  /** 上游在思考、正文还没开始 —— 用来把「一动不动」变成一句人话 */
-  thinking?: boolean
+  progress: AiProgress
   logs: AiLog[]
   activeLogId: number | null
   /** 面板宽度（px），来自阅读偏好 */
@@ -146,9 +114,8 @@ export default function AiPanel({
   }, [response])
 
   const type = request?.type ?? 'explain'
-  const stages = stagesOf(type)
-  const stageIdx = Math.min(stages.length - 1, Math.floor(elapsed / 4000))
-  const streaming = loading && partial.length > 0
+  const oldExplain = response?.prompt_type === 'explain' && !hasReading(response.result)
+  const logId = !loading && !error && response?.prompt_type === 'explain' ? response.ai_log_id : null
 
   const copy = () => {
     const text =
@@ -193,15 +160,6 @@ export default function AiPanel({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="text-sm font-semibold">{AI_LABEL[type]}</span>
-            {streaming ? (
-              <span
-                className="rounded px-1.5 py-0.5 text-[10px]"
-                style={{ background: 'var(--code-bg)', color: 'var(--ink-faint)' }}
-                data-testid="stream-badge"
-              >
-                流式
-              </span>
-            ) : null}
             {response ? (
               <span
                 className="rounded px-1.5 py-0.5 text-[10px]"
@@ -241,41 +199,20 @@ export default function AiPanel({
       {/* 主体 */}
       <div className="min-h-0 flex-1 overflow-auto px-3.5 py-3">
         {loading ? (
-          <div className="flex flex-col py-2">
+          <div className="flex flex-col py-2" role="status" data-testid="ai-progress" data-state={progress}>
             <div className="flex items-center gap-2">
               <div
                 className="h-4 w-4 shrink-0 animate-spin rounded-full"
                 style={{ border: '2px solid var(--rule)', borderTopColor: 'var(--link)' }}
+                aria-hidden="true"
               />
               <p className="text-sm" style={{ color: 'var(--ink-soft)' }}>
-                {streaming ? '正在生成…' : stages[stageIdx]}
+                {progress === 'writing' ? '正在整理原文讲解…' : '正在理解原文和上下文…'}
               </p>
-              <p className="ml-auto text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              <p className="ml-auto text-[11px]" style={{ color: 'var(--ink-faint)' }} aria-hidden="true">
                 {(elapsed / 1000).toFixed(1)}s
               </p>
             </div>
-
-            {streaming ? (
-              <pre
-                data-testid="ai-partial"
-                className="mt-3 max-h-[46vh] overflow-auto whitespace-pre-wrap break-all rounded-md p-2.5 text-[11px] leading-relaxed"
-                style={{ background: 'var(--code-bg)', color: 'var(--ink-soft)' }}
-              >
-                {partial}
-              </pre>
-            ) : thinking ? (
-              <p
-                data-testid="ai-thinking"
-                className="mt-2 text-[11px]"
-                style={{ color: 'var(--ink-faint)' }}
-              >
-                模型正在思考（这一步不产出正文）。
-              </p>
-            ) : (
-              <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                {elapsed > 12000 ? '句子越长越慢，结果会缓存，下次秒回。' : '已连接，等待首字节…'}
-              </p>
-            )}
           </div>
         ) : null}
 
@@ -296,7 +233,12 @@ export default function AiPanel({
 
         {!loading && !error && response ? (
           <>
-            <AiResultView type={response.prompt_type} result={response.result} />
+            <AiResultView key={response.ai_log_id} type={response.prompt_type} result={response.result} />
+            {oldExplain ? (
+              <button type="button" className="er-btn mt-3 !px-3 !py-1 !text-xs" onClick={onRetry}>
+                用新版解析
+              </button>
+            ) : null}
             {/* 语法要点是自动入册的 —— 不告诉用户的话，「语法清单里凭多出一条」 */}
             {response.enrolled?.points ? (
               <p
@@ -315,7 +257,13 @@ export default function AiPanel({
           </>
         ) : null}
 
-        {!loading && !error && !response ? (
+        {logId != null ? <AiFollowUps key={logId} logId={logId} /> : null}
+
+        {!loading && !error && !response && request?.text ? (
+          <button type="button" className="er-btn !px-3 !py-1 !text-xs" onClick={onRetry}>解析选区</button>
+        ) : null}
+
+        {!loading && !error && !response && !request?.text ? (
           <p className="py-6 text-center text-sm" style={{ color: 'var(--ink-faint)' }}>
             在正文里选中一段，点【解析】。
             <br />
@@ -356,7 +304,7 @@ export default function AiPanel({
                   <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>
                     {log.source === 'cache' ? '缓存' : '生成'} · #{log.id}
                   </span>
-                  <span className="mt-0.5 block truncate">{log.input_text.replace(/\s+/g, ' ').slice(0, 46)}</span>
+                  <span className="mt-0.5 block truncate">{(log.selection_text ?? log.input_text).replace(/\s+/g, ' ').slice(0, 46)}</span>
                 </button>
                 {/* 解析有误操作（选长了、选错了）时留一个删除口，悬停才亮出来 */}
                 <button

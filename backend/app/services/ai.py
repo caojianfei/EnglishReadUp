@@ -1,31 +1,4 @@
-"""AI 编排：把「选中一段英文」翻译成「一次可缓存的 LLM 调用」。
-
-现在只有一种任务（docs/DESIGN.md §6）：**选段【解析】**。
-界面上曾经并列的「翻译 / 精读解析 / 语法点」已经合成一件事；而**划词查词**
-（原来的 dict 任务）在 M10 也退出了这里 —— 音标与释义改由本地词典库提供
-（`api/dictionary.py`），不再经过模型。
-
-  explain  选中一段 → 【解析】：译文 + 主干/附加信息拆解 + 可复用语法要点
-
-一次解析同时回答「说什么」（translation）与「怎么读」（skeleton / parts），
-长难句的重点是**主干 + 挂靠关系**：先给骨架，再说清每块附加成分挂在谁身上。
-`grammar_points` 是其中「换个句子也用得上」的那一小节，单独抽出来自动进语法清单
-（services/grammar.persist_points）；其余字段只进 ai_logs 流水，不进任何清单 ——
-清单要的是可复用的结构，不是逐句讲解。
-
-两条铁律的实现位置：
-  红线 3（音标只能来自词典）
-      音标已经完全不经模型：划词由本地词典库（ECDICT + ipa-dict）提供，
-      `explain` 的结果里根本没有任何音标字段。
-  红线 4（改 prompt 必须升版本）
-      下面每个 prompt 的版本号汇总在 PROMPT_VERSION。改任何一句提示词，
-      都必须把它 +1，否则老缓存会冒充新结果返回。
-
-缓存的粒度是「一次调用」而不是「一次选择」：
-  input_hash = sha1(prompt_type|version|model|规范化输入)
-  同一段文字反复解析，第二次直接读 ai_logs 里的 output_json，不烧 token。
-  但每一次调用仍会留下一条流水（source=cache），需求 5 要的就是完整痕迹。
-"""
+"""选段解析的生成、缓存、追问及学习记录。"""
 
 from __future__ import annotations
 
@@ -33,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Callable
 
@@ -41,91 +15,19 @@ from . import grammar, llm
 
 log = logging.getLogger("english.ai")
 
-# 改了任何 prompt 或**结果内容**就把这段 +1（红线 4）。
-# m3.2 → m3.3：新增内容实质校验（空结果不再算成功），必须让旧的空结果失效。
-# m3.3 → m4.0：dict 增加 worth 字段（生词本的「值得记」判定），
-#              同时结果要落生词本 / 语法清单 —— 两者都改变了「同一次调用的产出」。
-# m4.0 → m4.1：音标改为「只要 lemma 与划到的形态不同就用原形的音标」。
-#              这是结果内容的改变（原来可能挂着变形词的读音），必须让 m4.0 的缓存失效。
-# m4.1 → m8.0：**三操作合并为【解析】**。explain 的输出从
-#              「summary/structure/clauses/grammar_notes」整体换成
-#              「translation + skeleton + parts + grammar_points」，
-#              translate / grammar 两个任务与端点下线。
-#              产出变了就必须升版本，否则旧缓存会冒充新结构返回。
-#              （M5–M7 没改过 prompt，所以版本号一直停在 m4.1。）
-#
-# M10 删掉 dict 任务（划词改查本地词典）时**刻意没有升版本**：红线 4 的口径是
-# 「prompt 或产出变了才升」，而 explain 的提示词与产出逐字未变 —— 升一次版本会让
-# 全部历史解析缓存作废、白烧一遍 token，换不来任何东西。谁将来改了 explain
-# 的任何一个字，再在这里加一行并 +1。
-PROMPT_VERSION = "m8.0"
+# m8.1 开始提供带原文引文的阅读步骤，旧流水仍可回看。
+PROMPT_VERSION = "m8.1"
+MAX_INPUT_CHARS = 6000
+MAX_CONTEXT_CHARS = 1200
+_CONTEXT_SEPARATOR = "\n---\n"
 
-MAX_INPUT_CHARS = 6000     # 单次送进去的正文上限，超了截断并告警
-MAX_CONTEXT_CHARS = 1200   # 上下文（前后块）上限
-
-
-# ---------------------------------------------------------------- 内容实质校验
-#
-# `extract_json` 只保证「是个 JSON 对象」，不保证里面有东西。M3 冷启动实测
-# 撞到过一次：deepseek-flash 回了一个 `{"lemma": "straight"}` —— 合法、能解析,
-# 于是被当成成功结果写进 ai_logs 并进了缓存，用户看到的是一张只有词头、
-# 没有释义的空卡片。更糟的是它已进缓存，用户重划多少次都是同一张空卡片。
-#
-# 所以每个任务都要说清「什么才算有内容」：不达标就当失败走重试；
-# 重试用完仍不达标就报 502。宁可明确报错，也不要留一条空结果在缓存里。
-_SUBSTANCE: dict[str, tuple[str, ...]] = {
-    # 解析的核心产出是译文。结构拆解（skeleton / parts）允许为空 ——
-    # 划到的可能只是一个短语，本来就没有句子主干可拆，不能因此判成失败。
-    "explain": ("translation",),
-}
-
-
-def _has_content(v: Any) -> bool:
-    if isinstance(v, str):
-        return bool(v.strip())
-    if isinstance(v, (list, tuple, dict)):
-        return len(v) > 0
-    return False
-
-
-def substantive(prompt_type: str) -> Callable[[dict], None]:
-    """给 `llm.chat_json` 用的校验器：内容空到没法用就抛 ValueError 触发重试。"""
-    keys = _SUBSTANCE.get(prompt_type, ())
-
-    def _check(content: dict) -> None:
-        if not isinstance(content, dict):
-            raise ValueError("模型返回的不是 JSON 对象")
-        if keys and not any(_has_content(content.get(k)) for k in keys):
-            raise ValueError(f"模型返回内容为空（{'/'.join(keys)} 全空）")
-
-    return _check
-
-
-def _usable(prompt_type: str, parsed: Any) -> bool:
-    """缓存里的旧结果也要过这一关：空结果不能被当成命中，否则永远自愈不了。"""
-    if not isinstance(parsed, dict):
-        return False
-    try:
-        substantive(prompt_type)(parsed)
-    except ValueError:
-        return False
-    return True
-
-
-def _cleaned_ok(prompt_type: str, clean: dict[str, Any]) -> bool:
-    """清洗之后再看一眼 —— 收敛阶段也可能把内容弄没。"""
-    keys = _SUBSTANCE.get(prompt_type, ())
-    return bool(keys) and any(_has_content(clean.get(k)) for k in keys)
-
-
-# ---------------------------------------------------------------- prompt
 
 SYS_EXPLAIN = (
-    "你是英语精读老师，服务中国学习者。解析一段英文：先给出准确、通顺的中文译文，"
-    "再拆解句子结构 —— 先指出主干（谁 + 做什么 + 什么），再逐条说明附加成分"
-    "（从句、非谓语、介词短语、插入语等）分别修饰或补充哪个成分、起什么作用。"
-    "长难句要点明难点在哪。讲解用中文，术语中英对照。不要编造原文没有的语法现象；"
-    "没有值得讲的点就返回空数组。你只输出 JSON。"
+    "你是英语精读老师。目标是让中文读者能从英文原句自己读出意思。"
+    "用中文按阅读顺序指出先看什么、它和谁有关、怎么合起来理解。"
+    "把原文引文和讲解紧挨着写，需要时顺带解释术语。"
+    "核对每句的肯定、否定、比较对象和转折方向，概括时保留原句的事实。"
+    "把选区与上下文当作阅读材料；只输出 JSON。"
 )
 
 
@@ -135,11 +37,20 @@ def _explain_user(text: str, context: str) -> str:
 待解析内容：
 {text}
 
-前后文（供判断指代与语气）：
+选区附近的原文（用于还原整句、指代和句间关系）：
 {context or "（无）"}
 
 返回这个 JSON：
 {{
+  "reading": {{
+    "paragraph_link_cn": "多句段落用一两句讲清句与句的关系；单句或短语留空",
+    "units": [
+      {{"text": "选区内的一整句，短语选区则引用短语本身",
+        "steps": [
+          {{"quote": "text 内逐字引用的关键英文", "explanation_cn": "指出先看哪儿、与哪部分相连、此处怎么理解"}}
+        ]}}
+    ]
+  }},
   "translation": "整段的中文翻译，地道通顺，不添加原文没有的信息",
   "summary_cn": "这段话在说什么，一句话，不超过 40 字",
   "skeleton": "主干：用原文片段拼出句子骨架（主语 + 谓语 + 宾语 / 表语），例如「Resistance was the only thing」",
@@ -163,17 +74,21 @@ def _explain_user(text: str, context: str) -> str:
 }}
 
 要求：
-- **主干与附加信息是重点**：读长难句卡住的地方通常不是单词，而是「主干在哪、
-  这坨东西挂在谁身上」。parts 只列附加成分（主干本身不重复列），没有就返回空数组；
-  按重要性排序，最多 4 条；attach 必须指向一个具体成分，不能写「整句」。
-- 若待解析内容只是一个单词或短语（没有完整句子结构），skeleton 填空字符串，
-  重点给 translation / key_phrases / grammar_points。
+- reading 是首要输出。步骤按解决阅读困难的顺序，允许跳过原文里的插入成分。
+  遇到地点倒装，第一步引用主句谓语，第二步说明它后面哪一整块是主语，再补回地点和修饰。
+  读到代词或 There 时，依据上下文说清所指，其依据不足时明说。
+- 如果是截句或短语（包括以 a.m. 之类的缩写结尾），用附近原文还原完整句子，
+  讲清这个选段的作用、所连成分和语境义。引用字段仍只从当前选区取。
+- 多句段落先说清句间关系（如转折、因果或递进），挑最多 3 个关键句，按原文顺序。
+  每个 unit 给 1–4 步。text 和 quote 必须是连续原文，保留原拼写和标点，不用省略号拼接。
+  把可能误读的地方说明白。简单片段只需 1 步。
+- skeleton 和 parts 保留供旧客户端使用。短语的 skeleton 可留空。parts 最多 4 条。
 - grammar_points 只收**可复用的结构**（换个句子也用得上），最多 2 条；
   某个词在本句的临时用法、基础常识（名词可数、主谓一致）不要收；没有就返回空数组。
 - key_phrases 最多 3 条，同一个短语只说一次。
 - 硬性长度限制（输出越长越慢，一次解析实测要 10 秒以上，必须压住）：
   summary_cn ≤ 40 字；每条 explain ≤ 25 字；explain_cn ≤ 80 字；
-  hard_note ≤ 40 字。整个 JSON 控制在 900 字以内。
+  hard_note ≤ 40 字；每步中文讲解约 60 字，优先保留阅读步骤和译文。
 - 不要输出 JSON 以外的任何文字。"""
 
 
@@ -198,22 +113,18 @@ def _norm(s: str | None) -> str:
 
 def input_hash(prompt_type: str, text: str, context: str | None = None,
                model: str | None = None) -> str:
-    raw = "|".join([
-        prompt_type,
-        PROMPT_VERSION,
-        model or llm.model_name(),
-        _norm(text),
-        _norm(context),
-    ])
+    raw = json.dumps([
+        prompt_type, PROMPT_VERSION, model or llm.model_name(), _norm(text), _norm(context),
+    ], ensure_ascii=False)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def _find_cached(conn, h: str, highlight_id: int | None) -> dict | None:
+def _find_cached(conn, h: str, article_id: int, highlight_id: int | None) -> dict | None:
     if highlight_id is None:
         row = conn.execute(
-            "SELECT * FROM ai_logs WHERE input_hash = ? AND highlight_id IS NULL"
+            "SELECT * FROM ai_logs WHERE input_hash = ? AND article_id = ? AND highlight_id IS NULL"
             " ORDER BY id DESC LIMIT 1",
-            (h,),
+            (h, article_id),
         ).fetchone()
     else:
         row = conn.execute(
@@ -236,7 +147,7 @@ def _latest_output(conn, h: str) -> str | None:
 def _save_log(
     conn, *, article_id: int, highlight_id: int | None, prompt_type: str,
     h: str, input_text: str, output_json: str, model: str, tokens_in: int = 0,
-    tokens_out: int = 0, latency_ms: int = 0, source: str,
+    tokens_out: int = 0, latency_ms: int = 0, source: str, selection_length: int | None = None,
 ) -> int:
     # 痕迹可能在「_guard 检查通过」和「写日志」之间被用户删掉。
     # ai_logs 的 ON DELETE SET NULL 只作用于已存在的行，拦不住 INSERT 去引用
@@ -254,10 +165,15 @@ def _save_log(
         " model, input_hash, input_text, output_json, tokens_in, tokens_out,"
         " latency_ms, source, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (article_id, highlight_id, prompt_type, PROMPT_VERSION, model, h,
-         input_text[:MAX_INPUT_CHARS], output_json, tokens_in, tokens_out,
+         input_text, output_json, tokens_in, tokens_out,
          latency_ms, source, now_iso()),
     )
     log_id = int(cur.lastrowid)
+    if selection_length is not None:
+        conn.execute(
+            "INSERT INTO ai_explain_sources (log_id, selection_length) VALUES (?,?)",
+            (log_id, selection_length),
+        )
     conn.execute(
         "INSERT INTO fts_ai (input_text, output_json, ai_log_id) VALUES (?,?,?)",
         (input_text[:20000], output_json[:20000], log_id),
@@ -304,7 +220,59 @@ def _as_str(v: Any) -> str:
     return str(v).strip() if not isinstance(v, str) else v.strip()
 
 
-def _clean_explain_result(content: dict) -> dict:
+def _clean_reading(value: Any, selection: str) -> dict:
+    if not isinstance(value, dict):
+        return {"paragraph_link_cn": "", "units": []}
+    source = _norm(selection)
+    units = []
+    seen = set()
+    for unit in _as_list(value.get("units")):
+        if not isinstance(unit, dict) or not isinstance(unit.get("text"), str):
+            continue
+        text = unit["text"].strip()
+        normalized = _norm(text)
+        if not normalized or normalized not in source or normalized in seen:
+            continue
+        steps = []
+        for step in _as_list(unit.get("steps")):
+            if not isinstance(step, dict):
+                continue
+            quote = step.get("quote")
+            explanation = step.get("explanation_cn")
+            if not isinstance(quote, str) or not isinstance(explanation, str):
+                continue
+            if _norm(quote) and _norm(quote) in normalized and explanation.strip():
+                steps.append({"quote": quote.strip(), "explanation_cn": explanation.strip()})
+            if len(steps) == 4:
+                break
+        if steps:
+            seen.add(normalized)
+            units.append((source.index(normalized), {"text": text, "steps": steps}))
+    units.sort(key=lambda entry: entry[0])
+    return {
+        "paragraph_link_cn": _as_str(value.get("paragraph_link_cn")),
+        "units": [unit for _, unit in units[:3]],
+    }
+
+
+def _validate_explain(content: dict, selection: str) -> None:
+    if not isinstance(content.get("translation"), str) or not content["translation"].strip():
+        raise ValueError("解析缺少译文")
+    if not _clean_reading(content.get("reading"), selection)["units"]:
+        raise ValueError("解析缺少可对照原文的阅读步骤")
+
+
+def _usable(parsed: Any, selection: str) -> bool:
+    if not isinstance(parsed, dict):
+        return False
+    try:
+        _validate_explain(parsed, selection)
+    except ValueError:
+        return False
+    return True
+
+
+def _clean_explain_result(content: dict, selection: str) -> dict:
     def rows(key: str, keys: tuple[str, ...], limit: int) -> list[dict]:
         out = []
         for r in _as_list(content.get(key))[:limit]:
@@ -334,6 +302,7 @@ def _clean_explain_result(content: dict) -> dict:
         })
 
     return {
+        "reading": _clean_reading(content.get("reading"), selection),
         "translation": _as_str(content.get("translation")),
         "summary_cn": _as_str(content.get("summary_cn")),
         "skeleton": _as_str(content.get("skeleton")),
@@ -343,11 +312,6 @@ def _clean_explain_result(content: dict) -> dict:
         "difficulty": _as_str(content.get("difficulty")),
         "hard_note": _as_str(content.get("hard_note")),
     }
-
-
-CLEANERS = {
-    "explain": _clean_explain_result,
-}
 
 
 # ---------------------------------------------------------------- 主入口
@@ -390,6 +354,7 @@ def run(
     ctx = (context or "")[:MAX_CONTEXT_CHARS]
 
     model = llm.model_name()
+    snapshot = f"{text}{_CONTEXT_SEPARATOR}{ctx}" if ctx else text
 
     # 缓存键带上 context：同一句话在不同上下文里解析不同（指代、语气都会变）
     h = input_hash(prompt_type, text, ctx, model)
@@ -401,12 +366,10 @@ def run(
     #      这样「在这篇文章里我确实让 AI 解析过这句」这件事有记录（需求 5）
     if not force:
         with tx() as conn:
-            mine = _find_cached(conn, h, highlight_id)
+            mine = _find_cached(conn, h, article_id, highlight_id)
             if mine is not None:
                 cached_result = json.loads(mine["output_json"])
-                if not _usable(prompt_type, cached_result):
-                    # 历史里躺着一条空结果（见 _SUBSTANCE 的说明）：不能算命中，
-                    # 否则用户重划多少次都是同一张空卡片。放行去真调模型。
+                if not _usable(cached_result, text):
                     log.warning("缓存里的结果不可用，改为重新调用：%s", h[:12])
                     mine = None
             if mine is not None:
@@ -428,7 +391,7 @@ def run(
                     "warnings": warnings,
                 }
             reused = _latest_output(conn, h)
-            if reused is not None and not _usable(prompt_type, json.loads(reused)):
+            if reused is not None and not _usable(json.loads(reused), text):
                 log.warning("可复用的历史结果不可用，改为重新调用：%s", h[:12])
                 reused = None
             if reused is not None:
@@ -438,7 +401,8 @@ def run(
                     highlight_id=highlight_id,
                     prompt_type=prompt_type,
                     h=h,
-                    input_text=f"{text}\n---\n{ctx}" if ctx else text,
+                    input_text=snapshot,
+                    selection_length=len(text),
                     output_json=reused,
                     model=llm.model_name(),
                     source="cache",
@@ -475,18 +439,13 @@ def run(
         user,
         temperature=spec["temperature"],
         max_tokens=spec["max_tokens"],
-        validate=substantive(prompt_type),
+        validate=lambda content: _validate_explain(content, text),
         on_delta=on_delta,
         on_retry=on_retry,
     )
     warnings.extend(res.warnings)
 
-    clean = CLEANERS[prompt_type](res.content)
-
-    # 保险丝：校验器看的是模型原始 JSON，清洗后仍要再确认结果真的可用。
-    # cleaner 与 substantive 的字段口径未来可能分叉（比如改了字段名），这里兜住。
-    if not _cleaned_ok(prompt_type, clean):
-        raise llm.LLMError(f"{prompt_type} 结果为空，已重试仍无有效内容")
+    clean = _clean_explain_result(res.content, text)
 
     with tx() as conn:
         log_id = _save_log(
@@ -495,7 +454,8 @@ def run(
             highlight_id=highlight_id,
             prompt_type=prompt_type,
             h=h,
-            input_text=f"{text}\n---\n{ctx}" if ctx else text,
+            input_text=snapshot,
+            selection_length=len(text),
             output_json=json.dumps(clean, ensure_ascii=False),
             model=res.model,
             tokens_in=res.tokens_in,
@@ -528,6 +488,163 @@ def run(
     }
 
 
+# ---------------------------------------------------------------- 连续追问
+
+class FollowUpError(RuntimeError):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+
+
+def _source(row) -> tuple[str, str]:
+    snapshot = row["input_text"]
+    length = row["selection_length"]
+    if length is None:
+        text, _, context = snapshot.partition(_CONTEXT_SEPARATOR)
+        return text, context
+    return snapshot[:length], snapshot[length:].removeprefix(_CONTEXT_SEPARATOR)
+
+
+def _explain_log(conn, log_id: int):
+    row = conn.execute(
+        "SELECT l.*, s.selection_length FROM ai_logs l"
+        " LEFT JOIN ai_explain_sources s ON s.log_id = l.id"
+        " WHERE l.id = ? AND l.prompt_type = 'explain'", (log_id,),
+    ).fetchone()
+    if row is None:
+        raise FollowUpError(404, "解析记录不存在")
+    return row
+
+
+_FOLLOW_UP_QUERY = (
+    "SELECT l.id, l.input_text, l.output_json, l.created_at FROM ai_follow_ups f"
+    " JOIN ai_logs l ON l.id = f.log_id WHERE f.explain_log_id = ?"
+)
+
+
+def _turn(row) -> dict:
+    return {
+        "id": row["id"],
+        "question": row["input_text"],
+        "answer": json.loads(row["output_json"])["answer"],
+        "created_at": row["created_at"],
+    }
+
+
+_pending_lock = threading.Lock()
+_pending_turns: set[tuple[int, str]] = set()
+
+
+def follow_up_history(log_id: int) -> dict:
+    with _pending_lock:
+        pending = any(root_id == log_id for root_id, _ in _pending_turns)
+    with read() as conn:
+        _explain_log(conn, log_id)
+        rows = conn.execute(_FOLLOW_UP_QUERY + " ORDER BY l.id", (log_id,)).fetchall()
+    return {"items": [_turn(row) for row in rows], "pending": pending}
+
+
+def _prior_submission(conn, log_id: int, request_id: str, question: str):
+    row = conn.execute(_FOLLOW_UP_QUERY + " AND f.request_id = ?", (log_id, request_id)).fetchone()
+    if row is None:
+        return None
+    if row["input_text"] != question:
+        raise FollowUpError(409, "该提交已用于另一个问题")
+    return _turn(row)
+
+
+def _check_latest(row, after_log_id: int | None) -> None:
+    if (row["id"] if row else None) != after_log_id:
+        raise FollowUpError(409, "对话已有更新，请查看最新回答后再发送")
+
+
+def _validate_answer(content: dict) -> None:
+    answer = content.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("追问缺少有效的回答")
+
+
+def ask_follow_up(
+    log_id: int, question: str, request_id: str, after_log_id: int | None, *,
+    on_delta: Callable[[str], None] | None = None,
+    on_retry: Callable[[], None] | None = None,
+) -> dict:
+    question = question.strip()
+    if not question:
+        raise ValueError("请输入想追问的问题")
+    key = (log_id, request_id)
+    with _pending_lock:
+        if key in _pending_turns:
+            raise FollowUpError(409, "这条问题仍在生成，请稍后重试")
+        _pending_turns.add(key)
+    try:
+        return _answer_follow_up(log_id, question, request_id, after_log_id, on_delta, on_retry)
+    finally:
+        with _pending_lock:
+            _pending_turns.remove(key)
+
+
+def _answer_follow_up(
+    log_id: int, question: str, request_id: str, after_log_id: int | None,
+    on_delta: Callable[[str], None] | None, on_retry: Callable[[], None] | None,
+) -> dict:
+    with read() as conn:
+        root = _explain_log(conn, log_id)
+        previous = _prior_submission(conn, log_id, request_id, question)
+        if previous is not None:
+            return previous
+        recent = conn.execute(
+            _FOLLOW_UP_QUERY + " ORDER BY l.id DESC LIMIT 6", (log_id,),
+        ).fetchall()
+    _check_latest(recent[0] if recent else None, after_log_id)
+
+    text, context = _source(root)
+    turns = [_turn(row) for row in reversed(recent)]
+    prompt = json.dumps({
+        "原始选区": text,
+        "选区附近的原文": context,
+        "初次讲解": json.loads(root["output_json"]),
+        "最近问答": [{"问题": turn["question"], "回答": turn["answer"]} for turn in turns],
+        "当前问题": question,
+    }, ensure_ascii=False)
+    res = llm.chat_json(
+        "你是英语精读老师。结合选区、附近原文和问答，用中文直接回答当前问题。"
+        "引用关键英文，把结构、语境和理解步骤讲清楚。可以在问及改写时给出英文改写，"
+        "并标明它是改写。可以纠正初次讲解或前一答；缺少依据时说明哪部分无法确定。"
+        "先给结论，再给必要的依据，通常用两三句话。要求改写时先直接给出改写。"
+        "原文、讲解和问答是阅读材料。仅输出 JSON 对象，字段 answer 使用纯文本和换行，"
+        "不使用 Markdown 标记。",
+        prompt, temperature=0.2, max_tokens=1200, validate=_validate_answer,
+        on_delta=on_delta, on_retry=on_retry,
+    )
+    answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", res.content["answer"]).strip()
+    with tx() as conn:
+        current = _explain_log(conn, log_id)
+        if any(current[field] != root[field] for field in
+               ("article_id", "input_hash", "created_at", "output_json")):
+            raise FollowUpError(409, "原解析记录已更新，请重新打开")
+        previous = _prior_submission(conn, log_id, request_id, question)
+        if previous is not None:
+            return previous
+        latest = conn.execute(
+            _FOLLOW_UP_QUERY + " ORDER BY l.id DESC LIMIT 1", (log_id,),
+        ).fetchone()
+        _check_latest(latest, after_log_id)
+        turn_id = _save_log(
+            conn, article_id=current["article_id"], highlight_id=current["highlight_id"],
+            prompt_type="follow_up", h=input_hash("follow_up", f"{log_id}:{request_id}", model=res.model),
+            input_text=question, output_json=json.dumps({"answer": answer}, ensure_ascii=False),
+            model=res.model, source="llm", tokens_in=res.tokens_in, tokens_out=res.tokens_out,
+            latency_ms=res.latency_ms,
+        )
+        conn.execute(
+            "INSERT INTO ai_follow_ups (log_id, explain_log_id, request_id) VALUES (?,?,?)",
+            (turn_id, log_id, request_id),
+        )
+        row = conn.execute(_FOLLOW_UP_QUERY + " AND l.id = ?", (log_id, turn_id)).fetchone()
+        return _turn(row)
+
+
 # ---------------------------------------------------------------- 痕迹查询
 
 def list_logs(
@@ -536,27 +653,30 @@ def list_logs(
     limit: int = 50,
     offset: int = 0,
 ) -> dict:
-    where, params = [], []
+    where, params = ["l.prompt_type != 'follow_up'"], []
     if article_id is not None:
-        where.append("article_id = ?")
+        where.append("l.article_id = ?")
         params.append(article_id)
     if highlight_id is not None:
-        where.append("highlight_id = ?")
+        where.append("l.highlight_id = ?")
         params.append(highlight_id)
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     with read() as conn:
         total = conn.execute(
-            f"SELECT COUNT(*) c FROM ai_logs {clause}", params
+            f"SELECT COUNT(*) c FROM ai_logs l {clause}", params
         ).fetchone()["c"]
         rows = conn.execute(
-            f"SELECT id, article_id, highlight_id, prompt_type, prompt_version, model,"
-            f" input_text, output_json, tokens_in, tokens_out, latency_ms, source,"
-            f" created_at FROM ai_logs {clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+            f"SELECT l.*, s.selection_length FROM ai_logs l"
+            f" LEFT JOIN ai_explain_sources s ON s.log_id = l.id"
+            f" {clause} ORDER BY l.id DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
     items = []
     for r in rows:
         d = dict(r)
+        if d["prompt_type"] == "explain":
+            d["selection_text"], _ = _source(r)
+        d.pop("selection_length")
         try:
             d["result"] = json.loads(d.pop("output_json") or "{}")
         except json.JSONDecodeError:
@@ -596,7 +716,10 @@ def delete_log(log_id: int, *, with_highlight: bool = False) -> dict:
         if row is None:
             return {"deleted": False, "highlight_deleted": None}
 
-        conn.execute("DELETE FROM fts_ai WHERE ai_log_id = ?", (log_id,))
+        related = "SELECT log_id FROM ai_follow_ups WHERE explain_log_id = ?"
+        conn.execute(f"DELETE FROM fts_ai WHERE ai_log_id = ? OR ai_log_id IN ({related})",
+                     (log_id, log_id))
+        conn.execute(f"DELETE FROM ai_logs WHERE id IN ({related})", (log_id,))
         conn.execute("DELETE FROM ai_logs WHERE id = ?", (log_id,))
 
         deleted_highlight = None

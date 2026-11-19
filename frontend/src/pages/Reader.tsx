@@ -1,7 +1,7 @@
 /**
  * 阅读页。
  *
- * 三个承诺在这里落地：
+ * 阅读页的主要行为：
  * 1. **离线可读**（M2）—— 正文来自 `/api/articles/{id}`（断网走 localStorage 缓存），
  *    图片来自后端 `/media`，全链路不碰原站。
  * 2. **刷新回原位**（M2）—— 位置优先用 `last_block_id` 还原（图片懒加载会把页面撑高，
@@ -10,9 +10,7 @@
  *    拖选一段：只弹【解析】按钮，**点了才落痕、才调模型**（避免误触白烧 token；
  *    「划了但没解析」的中间态也就不存在了 —— 没点过就当没划过）。
  *    高亮由「块内区间」重建，不写进正文数据。
- * 4. **等的时候看得见**（M5）—— 选段任务走 SSE，把模型正在吐的字实时画出来。
- *    解析冷启动要十几秒，光转圈会让人以为卡死；**结果本身没有任何变化**，
- *    流式只是把等待变得可解释（见 lib/stream.ts）。
+ * 4. **解析进度**：SSE 驱动等待状态，完整结果到达后显示可对照原文的阅读步骤。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -21,7 +19,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 
 import AiPanel from '../components/AiPanel'
-import type { AiRequest } from '../components/AiPanel'
+import type { AiProgress, AiRequest } from '../components/AiPanel'
 import BlockRenderer, { TextWithHighlights, buildRenderItems } from '../components/BlockRenderer'
 import SelectionPopover from '../components/SelectionPopover'
 import Toolbar from '../components/Toolbar'
@@ -34,7 +32,6 @@ import type {
   AiLog,
   AiLogList,
   AiResponse,
-  AiTaskType,
   Highlight,
   SelectionInfo,
   WordEntry,
@@ -281,42 +278,16 @@ export default function Reader({
   const [aiBusy, setAiBusy] = useState(false)
   const [aiErr, setAiErr] = useState<string | null>(null)
   const [activeLogId, setActiveLogId] = useState<number | null>(null)
-  /** 流式增量：模型正在吐的原始文本（每帧都是合法 JSON 的碎片，仅供「看见动静」） */
-  const [aiPartial, setAiPartial] = useState('')
-  const [aiThinking, setAiThinking] = useState(false)
-
-  /**
-   * 增量按帧节流。
-   *
-   * 一次 explain 实测能吐 150~400 个 chunk，每个都 `setState` 会让 React
-   * 在一秒内重渲染几百次，正文里的图片也跟着抖动。攒到一个动画帧再刷一次，
-   * 视觉上看不出差别，渲染次数却降到 60/s 以内。
-   */
-  const deltaBuf = useRef('')
-  const deltaRaf = useRef<number | null>(null)
-  const pushDelta = useCallback((piece: string) => {
-    if (!piece) {
-      // 空串是「上游在思考」的心跳，不进缓冲区，只翻一个标记
-      setAiThinking(true)
-      return
-    }
-    deltaBuf.current += piece
-    if (deltaRaf.current != null) return
-    deltaRaf.current = window.requestAnimationFrame(() => {
-      deltaRaf.current = null
-      setAiPartial(deltaBuf.current)
-    })
-  }, [])
-  const clearDelta = useCallback(() => {
-    deltaBuf.current = ''
-    if (deltaRaf.current != null) {
-      window.cancelAnimationFrame(deltaRaf.current)
-      deltaRaf.current = null
-    }
-    setAiPartial('')
-    setAiThinking(false)
-  }, [])
-  useEffect(() => clearDelta, [clearDelta])
+  const [aiProgress, setAiProgress] = useState<AiProgress>('waiting')
+  const aiRunId = useRef(0)
+  useEffect(() => {
+    setPanel(null)
+    setAiResp(null)
+    setAiErr(null)
+    setAiBusy(false)
+    setActiveLogId(null)
+    return () => { aiRunId.current += 1 }
+  }, [id])
 
   const qc = useQueryClient()
   /**
@@ -577,68 +548,87 @@ export default function Reader({
     [loadWord],
   )
 
-  /**
-   * 调一次模型，结果进右侧面板。
-   *
-   * M5 起走 SSE：`done` 帧带回的结果与原来的 `POST /api/ai/<kind>` 逐字同构，
-   * 所以面板、历史、入册回执全都不用改 —— 流式只是多了 `delta` 帧。
-   *
-   * 失败路径也一样分成两类（沿用原先的语义）：
-   *   4xx/5xx → 后端在 `error` 帧里给了 detail，直接显示；
-   *   fetch 本身抛了 → 是「连不上后端」，交给 catch 走 errorText。
-   */
   const runAi = useCallback(
-    async (req: AiRequest) => {
-      // 历史上这里按记录类型分流（dict / translate / grammar / explain）。现在只有
-      // 【解析】一种任务能跑：旧记录点了「重试」也统一用新版【解析】重跑一次
-      // （那是这类按钮唯一能做的事，顺便完成一次升级）；而 **dict 类型根本不会
-      // 走到这里** —— 划词已经改查本地词典，AiPanel 的重试按钮也只对 explain 显示。
-      const kind: AiTaskType = 'explain'
-      setPanel({ ...req, type: kind })
+    async (req: AiRequest, runId = ++aiRunId.current) => {
+      if (runId !== aiRunId.current) return
+      setPanel({ ...req, type: 'explain' })
       setAiResp(null)
       setAiErr(null)
       setAiBusy(true)
       setActiveLogId(null)
-      clearDelta()
+      setAiProgress('waiting')
       closePopover()
       try {
         await streamAi(
           {
-            kind,
+            kind: 'explain',
             article_id: id,
             text: req.text,
             block_id: req.blockId,
+            context: req.context,
             highlight_id: req.highlightId,
           },
           {
-            onDelta: pushDelta,
-            onReset: clearDelta,
+            onDelta: (piece) => {
+              if (runId === aiRunId.current) setAiProgress(piece ? 'writing' : 'thinking')
+            },
+            onReset: () => {
+              if (runId === aiRunId.current) setAiProgress('waiting')
+            },
             onDone: (resp) => {
-              setAiResp(resp)
-              setActiveLogId(resp.ai_log_id)
-              // 结果已经完整拿到，增量的使命结束 —— 留着会让用户
-              // 在半截 JSON 和成品之间来回看
-              clearDelta()
-              // 解析会往语法清单里落点：清单缓存（30 秒鲜度）得作废，
-              // 否则刚解析完点进【本篇清单】看到的还是上一次的结果
+              if (runId === aiRunId.current) {
+                setAiResp(resp)
+                setActiveLogId(resp.ai_log_id)
+              }
               refreshSummary()
             },
             onError: (status, detail) => {
-              setAiErr(detail || `HTTP ${status}`)
-              clearDelta()
+              if (runId === aiRunId.current) setAiErr(detail || `HTTP ${status}`)
             },
           },
         )
         void logQuery.refetch()
       } catch (e) {
-        setAiErr(errorText(e))
-        clearDelta()
+        if (runId === aiRunId.current) setAiErr(errorText(e))
       } finally {
-        setAiBusy(false)
+        if (runId === aiRunId.current) setAiBusy(false)
       }
     },
-    [id, closePopover, logQuery, pushDelta, clearDelta, refreshSummary],
+    [id, closePopover, logQuery, refreshSummary],
   )
+
+  const showLog = useCallback((log: AiLog, blockId: number | null) => {
+    aiRunId.current += 1
+    const separator = '\n---\n'
+    const text = log.selection_text ??
+      (log.prompt_type === 'explain' ? log.input_text.split(separator)[0] : log.input_text)
+    const context = blockId == null && log.highlight_id == null && log.prompt_type === 'explain'
+      ? log.input_text.slice(text.length + separator.length)
+      : undefined
+    setPanel({
+      type: log.prompt_type,
+      text,
+      blockId,
+      context,
+      highlightId: log.highlight_id,
+    })
+    setAiResp({
+      prompt_type: log.prompt_type,
+      result: log.result,
+      source: 'cache',
+      model: log.model,
+      cached: true,
+      tokens_in: 0,
+      tokens_out: 0,
+      latency_ms: log.latency_ms ?? 0,
+      ai_log_id: log.id,
+      prompt_version: log.prompt_version,
+      warnings: [],
+    })
+    setAiErr(null)
+    setAiBusy(false)
+    setActiveLogId(log.id)
+  }, [])
 
   /**
    * 从浮层点【解析】：先补落痕迹，再调模型。
@@ -651,13 +641,14 @@ export default function Reader({
     async (action: 'explain') => {
       if (!sel) return
       const { info } = sel
+      const runId = ++aiRunId.current
       const highlightId = await ensureHighlight(info)
       void runAi({
         type: action,
         text: info.surface,
         blockId: info.blockId,
         highlightId,
-      })
+      }, runId)
     },
     [sel, ensureHighlight, runAi],
   )
@@ -677,43 +668,22 @@ export default function Reader({
       }
       const log = (logQuery.data?.items ?? []).find((l) => l.highlight_id === h.id)
       if (log) {
-        // 历史记录转成与实时响应同构的形状，复用同一套渲染
-        setPanel({
-          type: log.prompt_type,
-          text: log.input_text,
-          blockId: null,
-          highlightId: log.highlight_id,
-        })
-        setAiResp({
-          prompt_type: log.prompt_type,
-          result: log.result,
-          source: 'cache',
-          model: log.model,
-          cached: true,
-          tokens_in: 0,
-          tokens_out: 0,
-          latency_ms: log.latency_ms ?? 0,
-          ai_log_id: log.id,
-          prompt_version: log.prompt_version,
-          warnings: [],
-        })
-        setActiveLogId(log.id)
-      } else {
-        // 划过但还没解析过：把选区信息放进面板，等用户点动作按钮
-        setPanel({
-          type: 'explain',
-          text: h.surface,
-          blockId: h.block_id,
-          highlightId: h.id,
-        })
-        setAiResp(null)
-        setActiveLogId(null)
+        showLog(log, h.block_id)
+        return
       }
+      aiRunId.current += 1
+      setPanel({
+        type: 'explain',
+        text: h.surface,
+        blockId: h.block_id,
+        highlightId: h.id,
+      })
+      setAiResp(null)
+      setActiveLogId(null)
       setAiErr(null)
       setAiBusy(false)
-      clearDelta()
     },
-    [logQuery.data, clearDelta, openWordCard],
+    [logQuery.data, openWordCard, showLog],
   )
 
   /**
@@ -749,33 +719,11 @@ export default function Reader({
 
   const openLog = useCallback(
     (log: AiLog) => {
-      setPanel({
-        type: log.prompt_type,
-        text: log.input_text,
-        blockId: null,
-        highlightId: log.highlight_id,
-      })
-      // 历史记录转成与实时响应同构的形状，复用同一套渲染
-      setAiResp({
-        prompt_type: log.prompt_type,
-        result: log.result,
-        source: 'cache',
-        model: log.model,
-        cached: true,
-        tokens_in: 0,
-        tokens_out: 0,
-        latency_ms: log.latency_ms ?? 0,
-        ai_log_id: log.id,
-        prompt_version: log.prompt_version,
-        warnings: [],
-      })
-      setAiErr(null)
-      setAiBusy(false)
-      setActiveLogId(log.id)
-      clearDelta()
+      const highlight = highlights.find((h) => h.id === log.highlight_id)
+      showLog(log, highlight?.block_id ?? null)
       scrollToHighlight(log.highlight_id)
     },
-    [clearDelta, scrollToHighlight],
+    [highlights, showLog, scrollToHighlight],
   )
 
   /** 取消标记：本地先撤掉（立刻见效），再删服务端 */
@@ -839,6 +787,7 @@ export default function Reader({
       }
       try {
         const res = await api.deleteAiLog(log.id, { withHighlight: orphan != null })
+        qc.removeQueries({ queryKey: ['aiFollowUps', log.id] })
         // 以服务端返回为准收尾：它删掉了哪处高亮就补一次本地清理。
         // 二者理论上一致（本地已按「是否独占」预判），但记录列表只取了最近
         // 60 条，预判有可能和库里对不上，按返回值对齐才不会有残留。
@@ -1186,8 +1135,7 @@ export default function Reader({
             response={aiResp}
             loading={aiBusy}
             error={aiErr}
-            partial={aiPartial}
-            thinking={aiThinking}
+            progress={aiProgress}
             logs={logs}
             activeLogId={activeLogId}
             width={prefs.panelWidth}
@@ -1195,7 +1143,11 @@ export default function Reader({
             onClose={() => {
               // 关面板要连「正在查看的那条」一起清：面板都没了，
               // 正文里那圈蓝框就没有了存在的理由
+              aiRunId.current += 1
               setPanel(null)
+              setAiResp(null)
+              setAiErr(null)
+              setAiBusy(false)
               setActiveLogId(null)
             }}
             // 只有【解析】能重试：历史里的 dict 记录已经无处可跑（划词不再经模型），

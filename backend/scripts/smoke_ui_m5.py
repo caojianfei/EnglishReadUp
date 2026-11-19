@@ -13,9 +13,7 @@
      错位的后果很隐蔽：用户以为自己选的是「记得」，实际记成了「太简单」。
   3. **例句提示真的把答案挖掉** —— 提示模式显示的那句里不能出现目标词，
      否则这不是提示，是把答案抄在题目上。
-  4. **流式增量真的画出来了** —— `[data-testid="ai-partial"]` 必须出现过。
-     如果这一句早就解析过（命中缓存），后端不会有任何 delta，这时退化为
-     「结果正常渲染 + 面板显示缓存」，脚本会打印说明而不是假绿。
+  4. **解析等待显示进度**，模型生成时切换文案，完成后展示阅读步骤。
 
 **对真实学习数据的影响**：这一节会把队列里已有的卡先暂停、收尾再恢复，
 所以复现时不会把用户的学习进度推着走。见 `quarantine()`。
@@ -463,20 +461,13 @@ async def main() -> None:  # noqa: C901
                     panel = await page.wait_for_selector('[data-testid="ai-panel"]', timeout=8000)
                     check(panel is not None, "AI 面板打开")
 
-                    # 轮询边等边看：首字节前会有 reasoning 阶段（回调空串），
-                    # 所以「增量框出现」和「思考提示出现」都要盯住。
-                    seen_partial = False
-                    seen_thinking = False
+                    seen_writing = False
                     t0 = time.perf_counter()
                     while time.perf_counter() - t0 < 40:
-                        if await page.query_selector('[data-testid="ai-partial"]'):
-                            seen_partial = True
-                            # 抓到增量立刻截图，晚了就没了（done 会把它清掉）
+                        if await page.query_selector('[data-testid="ai-progress"][data-state="writing"]'):
+                            seen_writing = True
                             await page.screenshot(path=str(SHOTS / "07-streaming.png"))
                             break
-                        if await page.query_selector('[data-testid="ai-thinking"]'):
-                            seen_thinking = True
-                        # 结果徽标出现 = 已经 done，不用再等
                         if await page.query_selector('[data-testid="ai-source-badge"]'):
                             break
                         await page.wait_for_timeout(120)
@@ -497,15 +488,21 @@ async def main() -> None:  # noqa: C901
                     else:
                         check(len(badge_txt) > 0 and badge_txt != "缓存",
                               "本次是真调用（徽标显示耗时）", badge_txt)
-                        check(seen_partial, "真调用时画出了流式增量")
+                        check(seen_writing, "真调用时显示正在生成讲解")
 
                     panel_txt = (await text_of(page, '[data-testid="ai-panel"]')) or ""
                     check(len(panel_txt) > 150, "面板里有实际结果（不是空白）",
                           f"{len(panel_txt)} 字")
-                    if seen_thinking:
-                        print("  · 观察到 reasoning 阶段的心跳提示", flush=True)
+                    check(await page.query_selector('[data-testid="reading-guide"]') is not None,
+                          "成品展示可对照原文的阅读步骤")
+                    open_sections = await page.locator('[data-testid="parse-result"] details').evaluate_all(
+                        "(sections) => sections.map((section) => section.open)"
+                    )
+                    check(bool(open_sections) and all(open_sections), "译文和语法要点默认展开")
+                    check(await page.query_selector('[data-testid="ai-progress"]') is None,
+                          "结果到达后收起进度")
                     check(await page.query_selector('[data-testid="ai-partial"]') is None,
-                          "结果到达后增量区已被清掉（不留半截 JSON）")
+                          "面板不会显示半截 JSON")
                     await page.screenshot(path=str(SHOTS / "08-ai-result.png"))
 
             # ------------------------------------------------------ G 控制台

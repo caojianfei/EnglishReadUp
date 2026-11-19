@@ -332,7 +332,25 @@ export interface DictResult extends AudioInfo {
  * 组织方式是「主干 → 挂靠」而不是按语法类别分栏：读长难句卡住的地方通常
  * 不是单词，而是「主干在哪、这坨东西挂在谁身上」。
  */
+export interface ReadingGuide {
+  paragraph_link_cn: string
+  units: { text: string; steps: { quote: string; explanation_cn: string }[] }[]
+}
+
+export interface FollowUpTurn {
+  id: number
+  question: string
+  answer: string
+  created_at: string
+}
+
+export interface FollowUpHistory {
+  items: FollowUpTurn[]
+  pending: boolean
+}
+
 export interface ExplainResult {
+  reading?: ReadingGuide
   translation: string
   summary_cn: string
   /** 主干（句子骨架）；划到的只是一个短语时为空串 */
@@ -389,7 +407,7 @@ export interface GrammarResult {
  */
 export type AiTaskType = 'dict' | 'explain'
 export type LegacyAiTaskType = 'translate' | 'grammar'
-export type AiPromptType = AiTaskType | LegacyAiTaskType
+export type AiPromptType = AiTaskType | LegacyAiTaskType | 'follow_up'
 
 export interface AiResponse<T = unknown> {
   prompt_type: AiPromptType
@@ -416,6 +434,7 @@ export interface AiLog {
   prompt_version: string
   model: string
   input_text: string
+  selection_text?: string | null
   result: Record<string, unknown>
   tokens_in: number | null
   tokens_out: number | null

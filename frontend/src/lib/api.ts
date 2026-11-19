@@ -18,6 +18,7 @@ import type {
   ArticleDetail,
   ArticleList,
   ExplainResult,
+  FollowUpHistory,
   GrammarList,
   GrammarPoint,
   Health,
@@ -285,6 +286,9 @@ export const api = {
 
   aiLogs: (articleId: number, limit = 50) =>
     sendJSON<AiLogList>(`/api/ai/logs?article_id=${articleId}&limit=${limit}`, 'GET'),
+
+  aiFollowUps: (logId: number) =>
+    sendJSON<FollowUpHistory>(`/api/ai/logs/${logId}/follow-ups`, 'GET'),
 
   /**
    * 删掉一条解析记录（误操作清理）。
