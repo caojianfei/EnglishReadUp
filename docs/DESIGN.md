@@ -49,6 +49,9 @@
 全部从环境变量读取，写入 `backend/.env`（不进版本库）。
 
 ```
+AUTH_USERNAME=
+AUTH_PASSWORD=
+AUTH_ORIGIN=http://127.0.0.1:8010
 LLM_PROVIDER=deepseek
 LLM_MODEL=deepseek-flash
 LLM_BASE_URL=https://api.deepseek.com/v1
@@ -153,7 +156,7 @@ English/
         │   ├── AiPanel.tsx         # M3：右侧解析面板 + 历史列表；M5：流式增量区
         │   └── Toolbar.tsx         # 主题/字号/行距/栏宽/图片开关/进度条
         └── lib/
-            ├── api.ts              # 后端契约封装 + localStorage 离线兜底
+            ├── api.ts              # 后端契约封装 + 标签页内存缓存
             ├── types.ts            # 与 backend/app/schemas.py 一一对应
             ├── prefs.ts            # 阅读偏好（只落 localStorage）
             ├── phonetic.ts         # M4：音标显示层归一（ɹ → r，只改渲染）
@@ -1303,22 +1306,20 @@ scroll (rAF 节流)
 后端 `PUT /api/articles/{id}/progress` 对 `last_block_id` 做归属校验，
 不属于该文章的块 id 按 `null` 处理，避免脏数据把「继续阅读」指到别人文章上。
 
-### 7.6 离线可读（M2 已实现）
+### 7.6 登录后的离线阅读
 
-「离线」的准确含义是**不依赖原站**，而不是不依赖本机服务：
+打开或刷新页面时先验证会话。已登录的标签页失去连接后，可以继续读已经加载的内容，直到会话过期。
 
 | 资源 | 来源 | 断网后 |
 |---|---|---|
-| 正文 blocks | `GET /api/articles/{id}` | 走 `localStorage` 缓存（`er:cache:` 前缀），顶栏出现「离线阅读」标记 |
-| 图片 | 后端 `/media/...`（抓取阶段已下载） | 正常显示 |
+| 正文 blocks | `GET /api/articles/{id}` | 从当前标签页的内存读取，顶栏出现「离线阅读」标记 |
+| 图片 | 后端 `/media/...`（抓取阶段已下载） | 已经显示的图片可随当前页面阅读 |
 | 字体 | 系统字体栈 | 正常显示 |
 
 GET 采取「网络优先 + 缓存兜底」：**HTTP 4xx/5xx 属于真实业务错误，不会被缓存掩盖**，
 只有网络层失败才降级读缓存。写操作（进度、标注）不缓存。
 
-M2 验收用 Playwright 真浏览器验证（`backend/scripts/smoke_ui.py`）：
-拦住一切非 `127.0.0.1` 的请求后页面图文完整 → 证明无外部依赖；
-切断 `/api` 后刷新正文仍在 → 证明缓存生效。
+退出或会话失效时清除内存缓存和 TanStack Query 缓存。升级后首次打开站点会清理旧版 `er:cache:` 学习内容。
 
 ---
 
@@ -1405,8 +1406,7 @@ lemma** 决定，不再依赖模型给的 lemma。
 | catch-all **必须最后注册** | Starlette 按注册顺序匹配。提前注册会把 `/api/*`、`/media/*`、`/docs` 一起吞掉 |
 | `/api`、`/media` 前缀、以及带扩展名的路径不回退 | 前者若返回 HTML，前端 `res.json()` 抛 `Unexpected token '<'`，比 404 难查；后者（`favicon.ico`、`robots.txt`）塞 HTML 回去只会让浏览器解析失败，404 更诚实 |
 
-缓存分两档：`index.html` 走 `no-cache`（换了版本不能还跑旧壳子），`/assets/*` 文件名带
-内容哈希所以给 `immutable` 长缓存（`_HashedAssets`）。两者配套才是正确的组合。
+页面和私有响应使用 `private, no-store`。公开的 `/assets/*` 文件名带内容哈希，可使用 `immutable` 长缓存。
 
 **Vite 5173 不删**：改前端代码时仍走 `npm run dev`（有 HMR），它与 8010 并存、互不干扰。
 8010 的形态解决的是「自己用一个服务就够」，不是开发形态。验收脚本用 `FRONT_URL`
@@ -1464,8 +1464,14 @@ FRONT_URL=http://127.0.0.1:8010 python scripts/smoke_ui.py    # 打 8010（构�
 
 已实现（M1 + M2 + **M3**）：
 
+FastAPI 统一验证会话。登录页、构建资源和认证入口允许匿名访问。会话 Cookie 有效期为 7 天，退出会撤销会话，进程重启会使会话失效。SQLite 单行保存连续失败次数和锁定截止时间，验证码仅可使用一次，15 分钟的锁定也会跨进程重启保留。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| `POST` | `/api/auth/captcha` | 签发 5 分钟有效的图片验证码，返回 `id` 和 PNG 的 `image` 数据地址 |
+| `POST` | `/api/auth/login` | 提交 `username`、`password`、`captcha_id` 和 `captcha`，成功返回 `expires_at` 并设置会话 Cookie |
+| `GET` | `/api/auth/session` | 校验会话并返回 `expires_at`（Unix 秒），失效时返回 401 |
+| `POST` | `/api/auth/logout` | 撤销当前会话并清除 Cookie，返回 204 |
 | `POST` | `/api/articles` | `{url, force_render?}` → 幂等创建，返回 article（`status=pending\|fetching\|done\|failed`） |
 | `GET` | `/api/articles` | 列表，`?limit=&offset=&q=`，按 id 倒序；带 `cover_url`、`block_count`、`image_count` 与阅读进度 |
 | `GET` | `/api/articles/{id}` | 详情：article + blocks（图片信息已平铺，含 `media_url`） |
@@ -1655,10 +1661,10 @@ M0 是风险闸门：若两个站点抓取质量不达标，先解决抓取再�
 | 图片资产命名 | `data/assets/{article_id}/{sha1(origin_url)[:16]}.{ext}`，扩展名由字节魔数判断 |
 | 语言字段 | 页面无 `<html lang>` 时兜底 `en`（六个样本实测全部命中不到） |
 | 痕迹保护 | `block_uid` 内容指纹 + `is_stale` 标记，重抓不删块（§4.3） |
-| 前端请求层 | TanStack Query（缓存 + 轮询）；GET 再加一层 `localStorage` 兜底做离线（§7.6） |
+| 前端请求层 | TanStack Query（缓存 + 轮询）；GET 使用当前标签页内存做离线兜底（§7.6） |
 | 阅读主题 | light/sepia/dark 三套 CSS 变量，偏好只存 `localStorage`，不进后端（§7.4） |
 | 前端开发代理 | Vite 把 `/api`、`/media` 反代到 `127.0.0.1:8010`，前端因此同源，免 CORS |
-| 前端产物托管 | 构建后由后端同进程直发（catch-all SPA 回退 + `index.html` `no-cache` + `/assets` `immutable`），日常只需起 8010；Vite 5173 保留给「正在改前端」时用（§7.8） |
+| 前端产物托管 | 构建后由后端同进程直发（catch-all SPA 回退，公开的 `/assets` 可长期缓存），日常只需起 8010。Vite 5173 用于前端开发（§7.8） |
 | 前端包管理 | **npm**。pnpm 11 在本机会把 `@types/react`、`@types/react-dom` 装成空目录（`.ignored_*`），tsc 因此报 TS2688，换 npm 解决 |
 | 进度锚点优先级 | 恢复时 `last_block_id` 优先于 `scroll_pct`（懒加载图片会改变页面总高，§7.5） |
 | 划词自动落库 | 划词即写 `highlights`，不等用户确认（需求 5）。同区间幂等，删痕迹不删 AI 历史（§7.2） |

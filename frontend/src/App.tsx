@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Route, Routes } from 'react-router-dom'
 
+import AuthGate from './components/AuthGate'
 import { onOfflineChange } from './lib/api'
 import { loadPrefs, savePrefs } from './lib/prefs'
 import type { ReadingPrefs } from './lib/prefs'
@@ -31,27 +32,29 @@ export default function App() {
       className="min-h-screen"
       style={{ background: 'var(--panel)', color: 'var(--ink)' }}
     >
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/vocab" element={<Vocab />} />
-        <Route path="/review" element={<Review />} />
-        <Route path="/search" element={<Search />} />
-        <Route path="/pos" element={<Pos />} />
-        <Route
-          path="/a/:id"
-          element={<Reader prefs={prefs} onChange={patch} isOffline={offline} />}
-        />
-        {/* 汇总清单走独立路由：它是「带走的东西」，不该挤在阅读栏里 */}
-        <Route path="/a/:id/summary" element={<Summary />} />
-        <Route
-          path="*"
-          element={
-            <div className="p-10 text-sm">
-              页面不存在。<a href="/">回首页</a>
-            </div>
-          }
-        />
-      </Routes>
+      <AuthGate>
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/vocab" element={<Vocab />} />
+          <Route path="/review" element={<Review />} />
+          <Route path="/search" element={<Search />} />
+          <Route path="/pos" element={<Pos />} />
+          <Route
+            path="/a/:id"
+            element={<Reader prefs={prefs} onChange={patch} isOffline={offline} />}
+          />
+          {/* 汇总清单走独立路由：它是「带走的东西」，不该挤在阅读栏里 */}
+          <Route path="/a/:id/summary" element={<Summary />} />
+          <Route
+            path="*"
+            element={
+              <div className="p-10 text-sm">
+                页面不存在。<a href="/">回首页</a>
+              </div>
+            }
+          />
+        </Routes>
+      </AuthGate>
     </div>
   )
 }

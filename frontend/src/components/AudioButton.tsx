@@ -9,7 +9,9 @@
  * 而「播放中 / 不可用」这两个状态在哪儿都要一致。
  */
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+
+import { apiFetch } from '../lib/http'
 
 const C = {
   faint: 'var(--ink-faint)',
@@ -59,6 +61,15 @@ export function AudioButton({
 }) {
   const [playing, setPlaying] = useState(false)
   const [failed, setFailed] = useState(false)
+  const player = useRef<HTMLAudioElement | null>(null)
+  useEffect(() => () => {
+    const element = player.current
+    if (!element) return
+    player.current = null
+    element.pause()
+    element.removeAttribute('src')
+    element.load()
+  }, [])
 
   const url = src || (word ? audioUrl(word, accent) : null)
   // missing 是**终态**：确认这个口音没有录音，画一个必然 404 的按钮只会让人以为坏了
@@ -70,15 +81,17 @@ export function AudioButton({
     if (playing) return
     setPlaying(true)
     const el = new Audio(url)
-    el.onended = () => setPlaying(false)
-    el.onerror = () => {
+    player.current = el
+    const finish = (error: boolean) => {
+      if (player.current !== el) return
+      player.current = null
       setPlaying(false)
-      setFailed(true)
+      setFailed(error)
+      if (error) void apiFetch('/api/auth/session').catch(() => undefined)
     }
-    void el.play().catch(() => {
-      setPlaying(false)
-      setFailed(true)
-    })
+    el.onended = () => finish(false)
+    el.onerror = () => finish(true)
+    void el.play().catch(() => finish(true))
   }
 
   const tip = failed

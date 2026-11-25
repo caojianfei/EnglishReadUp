@@ -13,6 +13,7 @@
  * 心跳是 SSE 注释帧（`: ping`），按协议忽略即可。
  */
 
+import { apiFetch } from './http'
 import type { AiResponse, AiTaskType, FollowUpTurn } from './types'
 
 export interface AiStreamPayload {
@@ -97,7 +98,7 @@ async function streamRequest<Result>(
   payload: object,
   h: StreamHandlers<Result>,
 ): Promise<void> {
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify(payload),

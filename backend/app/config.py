@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -20,7 +22,55 @@ class Settings(BaseSettings):
         env_file=BACKEND_DIR / ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
+
+    auth_username: str = ""
+    auth_password: SecretStr = SecretStr("")
+    # 站点来源列表（环境变量 AUTH_ORIGIN，多个入口用英文逗号分隔）。
+    # NoDecode：pydantic-settings 默认对 list 字段按 JSON 解析环境变量，
+    # 会把逗号串直接判死；禁掉后原始串交给下面的 validator 自己切分。
+    # cookie 属性按请求实际命中的入口切换：https 入口用 __Host- 前缀 + Secure，
+    # http 入口用普通名——所以 http/https 可以混配（本地 + frp 公网）。
+    auth_origin: Annotated[list[str], NoDecode] = ["http://127.0.0.1:8010"]
+
+    @field_validator("auth_origin", mode="before")
+    @classmethod
+    def _auth_origin(cls, value: object) -> list[str]:
+        if isinstance(value, str):
+            raw_items = value.split(",")
+        elif isinstance(value, (list, tuple)):
+            raw_items = [str(item) for item in value]
+        else:
+            raise ValueError("AUTH_ORIGIN 只填写协议、主机和可选端口，多个用英文逗号分隔") from None
+        origins: list[str] = []
+        for raw in raw_items:
+            item = raw.strip()
+            if not item:
+                continue
+            try:
+                origin = urlsplit(item)
+                port = origin.port
+            except ValueError:
+                raise ValueError("AUTH_ORIGIN 必须是有效的 HTTP 或 HTTPS 站点地址") from None
+            if (
+                origin.scheme not in {"http", "https"}
+                or not origin.hostname
+                or origin.username is not None
+                or origin.path not in {"", "/"}
+                or origin.query
+                or origin.fragment
+                or any(char.isspace() or char in "\\?#" for char in item)
+            ):
+                raise ValueError("AUTH_ORIGIN 只填写协议、主机和可选端口，多个用英文逗号分隔")
+            host = origin.hostname.encode("idna").decode("ascii")
+            host = f"[{host}]" if ":" in host else host
+            default_port = 443 if origin.scheme == "https" else 80
+            authority = host if port is None or port == default_port else f"{host}:{port}"
+            origins.append(f"{origin.scheme}://{authority}")
+        if not origins:
+            raise ValueError("AUTH_ORIGIN 不能为空")
+        return list(dict.fromkeys(origins))
 
     # ---- 存储 ----
     data_dir: Path = Field(default=BACKEND_DIR / "data")

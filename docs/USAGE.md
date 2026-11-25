@@ -96,7 +96,7 @@ npm install
 启动日志会写一行「词典数据缺失：… 已在后台开始下载」；进度看健康检查：
 
 ```bash
-curl http://127.0.0.1:8010/api/health     # 看 dict.bootstrap
+# 登录后在浏览器访问 http://127.0.0.1:8010/api/health，查看 dict.bootstrap
 ```
 
 数据还没下完时划词，词卡会直接显示「正在下载 ECDICT 词库 42%」而不是让你去跑脚本。
@@ -137,18 +137,25 @@ cd backend
 cp .env.example .env      # Windows: copy .env.example .env
 ```
 
-打开 `backend/.env`，至少填一项：
+打开 `backend/.env`，填写自己的登录账号和密码。
 
 ```ini
-LLM_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
+AUTH_USERNAME=
+AUTH_PASSWORD=
+AUTH_ORIGIN=http://127.0.0.1:8010
 ```
 
-**去哪拿 key**：登录 <https://platform.deepseek.com> → API Keys → 新建。
+登录需要输入图片中的 5 个字符，点击图片可以更换。账号、密码或验证码连续输错三次，账号会对所有来源锁定 15 分钟。已经登录的浏览器可继续使用。重启服务会使会话失效，锁定照常到期。
+
+需要选段解析时，在 [DeepSeek](https://platform.deepseek.com) 创建 API Key 并填写 `LLM_API_KEY`。
 
 ### 全部配置项
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `AUTH_USERNAME` | 空 | 必填。单账号用户名 |
+| `AUTH_PASSWORD` | 空 | 必填。单账号密码。只将真实密码写入本机 `.env` |
+| `AUTH_ORIGIN` | `http://127.0.0.1:8010` | 浏览器实际访问的协议、域名或 IP、端口，不含路径 |
 | `DATA_DIR` | `./data` | 数据目录。相对路径按 `backend/` 解析，也可写绝对路径 |
 | `FETCH_RATE_LIMIT` | `2.0` | 同一域名两次请求的最小间隔（秒），防被封 |
 | `FETCH_TIMEOUT` | `25` | 单次 HTTP 请求超时（秒） |
@@ -158,7 +165,7 @@ LLM_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
 | `LLM_PROVIDER` | `deepseek` | 供应商名（仅用于展示） |
 | `LLM_MODEL` | `deepseek-flash` | 模型名 |
 | `LLM_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容端点。**换供应商只改这三个值** |
-| `LLM_API_KEY` | 空 | 密钥。**必填**，否则 AI 功能全 502 |
+| `LLM_API_KEY` | 空 | AI 解析密钥，留空时解析返回 502 |
 | `ECDICT_DB` | 空（= `<DATA_DIR>/stardict.db`） | 本地词典库路径，一般不用改 |
 | `IPA_DICT_DIR` | 空（= `DATA_DIR`） | ipa-dict 两个 TSV 所在目录 |
 | `DICT_AUTODOWNLOAD` | `true` | 启动时自检并**在后台补齐**缺失的词典数据（见 §2.3）。`false` 则只提示、不联网 |
@@ -189,7 +196,7 @@ LLM_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx
 用健康检查一眼确认：
 
 ```bash
-curl http://127.0.0.1:8010/api/health
+# 登录后在浏览器打开 http://127.0.0.1:8010/api/health
 ```
 
 看到 `"api_key_set": false` 就是没配好。
@@ -224,7 +231,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8010       # 已激活环境时
 Uvicorn running on http://127.0.0.1:8010  (Press CTRL+C to quit)
 ```
 
-**验证**：浏览器打开 <http://127.0.0.1:8010/api/health>，应返回一段 JSON。
+首次访问会打开登录页。登录后在浏览器打开 <http://127.0.0.1:8010/api/health>，应返回一段 JSON。
 其中值得看的几个字段：
 
 | 字段 | 含义 |
@@ -269,6 +276,7 @@ npm run dev
 
 Vite 把 `/api` 与 `/media` 反向代理到 `127.0.0.1:8010`，所以浏览器看到的是同源请求，
 **不需要处理 CORS**，图片路径在开发与构建产物下完全一致（`frontend/vite.config.ts`）。
+使用 Vite 开发或预览时，将后端的 `AUTH_ORIGIN` 配为 `http://127.0.0.1:5173` 后重启。
 
 两个服务并存互不干扰：5173 用源码 + 热更新，8010 用构建产物。改完前端跑一次
 `npm run build`，8010 那边刷新即是最新版。
@@ -289,6 +297,12 @@ npm run preview      # 起 5173，已配好同样的代理
 几个终端就各自 `Ctrl+C`。后端会先跑完正在进行的抓取再退出（抓取在后台线程里）。
 
 ---
+
+### 4.5 云服务器部署
+
+- **HTTP 直连**。将 `AUTH_ORIGIN` 填为浏览器访问的 HTTP 地址（含端口），从 `backend/` 执行 `uvicorn app.main:app --host 0.0.0.0 --port 8010`，并按需要在安全组开放该端口。HTTP 下登录密码和会话没有传输加密。
+- **HTTPS 反代**。将 `AUTH_ORIGIN` 填为公开的 HTTPS 地址，后端继续监听 `127.0.0.1:8010`。反代或隧道将同一站点的请求转发到后端。应用根据配置对 Cookie 设置 `Secure`，部署时应保留 AI 流式响应。
+- 使用单个 Uvicorn worker，使验证码和会话由同一进程读取。更换密码时修改 `.env` 后重启。迁移现有文章、生词本和复习记录时先停止旧实例，再备份并迁移 `backend/data/`。
 
 ## 5. 使用流程
 
@@ -542,6 +556,8 @@ python scripts/<脚本名>.py
 
 ### 验收脚本（改代码后回归用）
 
+运行 `python scripts/smoke_auth.py` 可在临时目录中验证账号锁定、Cookie 和业务路由保护。下表保留各里程碑的验收记录。旧脚本发起真实 HTTP 请求时需要登录会话。
+
 | 脚本 | 覆盖 | 通过线 |
 |---|---|---|
 | `smoke_api.py` | 后端骨架：抓取入库、幂等、删除、进度 | 30/30 |
@@ -554,22 +570,6 @@ python scripts/<脚本名>.py
 | `smoke_ui_m4.py` | 浏览器：生词本、清单、检索、导出 | 59+/59+ |
 | `smoke_ui_m5.py` | 浏览器：复习卡、四档评分、流式增量 | 53/53 |
 | `smoke_m9.py` | 浏览器：标题划词/划句（区块对齐、刷新重建、检索回跳）、右栏拖宽 | 39/39 |
-
-**跑浏览器验收前**：后端（8010）必须在跑。前端有两个选择 —— 默认打 Vite（5173，
-需要 `npm run dev` 在跑），或者用 `FRONT_URL` 指到 8010 直接验构建产物（此时不需要
-Vite，但要先 `npm run build`）。都用真实浏览器
-（Playwright Chromium，`python -m playwright install chromium` 已包含）。
-
-```bash
-# 后端验收（不需要前端）
-python scripts/smoke_m5.py
-
-# 浏览器验收 —— 打 Vite 开发服（需 5173 在跑）
-python scripts/smoke_ui_m5.py
-
-# 浏览器验收 —— 打后端直发的构建产物（需先 npm run build，不需要 5173）
-FRONT_URL=http://127.0.0.1:8010 python scripts/smoke_ui_m5.py
-```
 
 > `smoke_ui_m5.py` 会先把真实复习卡**暂停并快照**（`quarantine`），造一次性卡
 > 做验收，结束时还原 —— 跑验收不会打乱你的复习进度。

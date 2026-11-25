@@ -14,6 +14,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from 'react-router-dom'
 
 import { api } from '../lib/api'
+import { LogoutButton } from './AuthGate'
 
 const TABS = [
   { to: '/', label: '文章库', match: (p: string) => p === '/' },
@@ -69,6 +70,9 @@ export default function AppNav() {
             </Link>
           )
         })}
+        <div className="ml-auto">
+          <LogoutButton />
+        </div>
       </nav>
     </header>
   )

@@ -2,11 +2,10 @@
  * 后端 API 客户端。
  *
  * 三个刻意的设计：
- * 1. GET 走「网络优先 + localStorage 兜底」。图片与正文都已本地化在后端，
- *    所以断网时仍能读到上一次的内容 —— 这就是 M2 验收里的「离线可读」。
+ * 1. GET 走「网络优先 + 当前标签页内存兜底」。已登录时断网仍能读到已加载的内容。
  *    注意 HTTP 4xx/5xx 属于真实错误，不会被兜底掩盖，只有网络层失败才降级。
  * 2. 进度上报是「增量 + keepalive」，页面卸载时也能送出去。
- * 3. AI 结果**不进** localStorage：后端已经按 input_hash 缓存，
+ * 3. AI 结果由后端按 input_hash 缓存，
  *    本地再存一份只会带来「后端换了 prompt 而前端还在用旧结果」的错位。
  */
 
@@ -40,17 +39,9 @@ import type {
   WordEntry,
 } from './types'
 
-const CACHE_PREFIX = 'er:cache:'
+import { apiFetch, ApiError } from './http'
 
-export class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message)
-    this.name = 'ApiError'
-  }
-}
+export { ApiError } from './http'
 
 /** 把后端返回的 `{"detail": "..."}` 变成能直接显示的句子。 */
 export function errorText(e: unknown): string {
@@ -94,66 +85,61 @@ export function onOfflineChange(cb: (v: boolean) => void): () => void {
 
 // ---------------------------------------------------------------- 缓存
 
-type CacheRow<T> = { at: number; data: T }
+let cached = new Map<string, unknown>()
 
-function readCache<T>(key: string): CacheRow<T> | null {
+export function clearLegacyCache(): void {
   try {
-    const raw = localStorage.getItem(CACHE_PREFIX + key)
-    return raw ? (JSON.parse(raw) as CacheRow<T>) : null
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('er:cache:')) localStorage.removeItem(key)
+    }
   } catch {
-    return null
+    /* 浏览器可能禁用了 localStorage */
   }
 }
 
-function writeCache<T>(key: string, data: T): void {
-  try {
-    localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ at: Date.now(), data }))
-  } catch {
-    /* 配额满了就算了，缓存不是关键路径 */
-  }
+export function clearLearningCache(): void {
+  cached.clear()
+  cached = new Map()
+  setOffline(false)
 }
 
 /** 清掉某篇文章的缓存（删除文章后调用，避免缓存复活）。 */
 export function dropCacheFor(articleId: number): void {
   const marker = `/api/articles/${articleId}`
-  try {
-    const keys = Object.keys(localStorage).filter((k) => {
-      if (!k.startsWith(CACHE_PREFIX)) return false
-      const url = k.slice(CACHE_PREFIX.length)
-      // 必须精确到路径段，否则 /api/articles/1 会把 /api/articles/12 一起删掉
-      return url === marker || url.startsWith(`${marker}/`) || url.startsWith(`${marker}?`)
-    })
-    keys.forEach((k) => localStorage.removeItem(k))
-  } catch {
-    /* ignore */
+  for (const url of cached.keys()) {
+    // 必须精确到路径段，否则 /api/articles/1 会把 /api/articles/12 一起删掉
+    if (url === marker || url.startsWith(`${marker}/`) || url.startsWith(`${marker}?`)) {
+      cached.delete(url)
+    }
   }
 }
 
 async function cachedGet<T>(url: string): Promise<T> {
-  const key = url
+  const cache = cached
   try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' } })
+    const res = await apiFetch(url, { headers: { Accept: 'application/json' } })
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       throw new ApiError(res.status, body.slice(0, 300) || res.statusText)
     }
     const data = (await res.json()) as T
-    writeCache(key, data)
-    setOffline(false)
+    if (cache === cached) {
+      cache.set(url, data)
+      setOffline(false)
+    }
     return data
   } catch (err) {
     if (err instanceof ApiError) throw err // 真实业务错误，不兜底
-    const hit = readCache<T>(key)
-    if (hit) {
+    if (cache === cached && cache.has(url)) {
       setOffline(true)
-      return hit.data
+      return cache.get(url) as T
     }
     throw err
   }
 }
 
 async function sendJSON<T>(url: string, method: string, body?: unknown): Promise<T> {
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -169,24 +155,20 @@ async function sendJSON<T>(url: string, method: string, body?: unknown): Promise
 /**
  * 清掉某个词的查词缓存（释义修正 / 恢复之后调用）。
  *
- * `cachedGet` 把每次查词结果都留了一份，断网时拿它兜底 —— 不清的话，
+ * `cachedGet` 把查词结果留在当前标签页，断网时拿它兜底 —— 不清的话，
  * 断网再划这个词还会弹出修正前的释义。两种入口（路径式 / `?word=`）都要清，
  * 带不带 `article_id` 等参数的变体也都算。
  */
 export function dropDictCache(word: string): void {
-  const markers = [`/api/dict/${encodeURIComponent(word)}`, `/api/dict?word=${encodeURIComponent(word)}`]
-  try {
-    const keys = Object.keys(localStorage).filter((k) => {
-      if (!k.startsWith(CACHE_PREFIX)) return false
-      const url = k.slice(CACHE_PREFIX.length).toLowerCase()
-      return markers.some((m) => {
-        const mk = m.toLowerCase()
-        return url === mk || url.startsWith(`${mk}?`) || url.startsWith(`${mk}&`)
-      })
-    })
-    keys.forEach((k) => localStorage.removeItem(k))
-  } catch {
-    /* ignore */
+  const encoded = encodeURIComponent(word).toLowerCase()
+  const markers = [`/api/dict/${encoded}`, `/api/dict?word=${encoded}`]
+  for (const key of cached.keys()) {
+    const url = key.toLowerCase()
+    if (markers.some((marker) =>
+      url === marker || url.startsWith(`${marker}?`) || url.startsWith(`${marker}&`)
+    )) {
+      cached.delete(key)
+    }
   }
 }
 
@@ -227,7 +209,7 @@ export const api = {
    * 查一个词：英美音标 + 词性 + 中/英释义 + 发音槽状态，一次拿全。
    *
    * 纯本地查询（ECDICT + ipa-dict），毫秒级、断网可用 —— 走 `cachedGet`
-   * 就是为了断网时还能命中 localStorage 里上次的结果（当电子词卡用）。
+   * 断网时还能命中当前标签页内存里的结果。
    *
    * 给了 `articleId` 时后端会顺手把它收进生词本（`enrolled` 是回执）；
    * 点正文里划过的词重弹词卡时也传，让「我又查了一次」这件事同样入册。
@@ -434,7 +416,7 @@ export interface SegmentPayload {
  */
 export function flushProgress(id: number, payload: ProgressPayload): void {
   try {
-    void fetch(`/api/articles/${id}/progress`, {
+    void apiFetch(`/api/articles/${id}/progress`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

@@ -17,17 +17,22 @@ import re
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api import ai as ai_api
-from .api import articles, dictionary as dict_api, review as review_api, search, traces, vocab as vocab_api
+from .access import AccessMiddleware
+from .api import articles, search, traces
+from .api import auth as auth_api
+from .api import dictionary as dict_api
+from .api import review as review_api
+from .api import vocab as vocab_api
 from .config import settings
 from .db import init_db
 from .services import (
     ai as ai_service,
     audio as audio_service,
+    auth as auth_service,
     dictdata,
     ecdict,
     ipa,
@@ -50,6 +55,7 @@ SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    auth_service.validate_config()
     settings.ensure_dirs()
     init_db()
     logging.getLogger("english").info("数据目录 %s | 数据库 %s", settings.data_dir, settings.db_file)
@@ -62,17 +68,9 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="EnglishReadUp", version="0.1.0", lifespan=lifespan)
 
-# 前端 Vite 开发服的跨源访问
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173", "http://127.0.0.1:5173",
-        "http://localhost:4173", "http://127.0.0.1:4173",
-    ],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(AccessMiddleware)
 
+app.include_router(auth_api.router)
 app.include_router(articles.router)
 app.include_router(search.router)
 app.include_router(traces.router)
@@ -84,7 +82,7 @@ app.include_router(review_api.router)
 
 @app.get("/media/{asset_key}/{filename}", include_in_schema=False)
 def media(asset_key: str, filename: str) -> FileResponse:
-    """本地化后的图片。文件名含内容哈希，可长期缓存。
+    """本地化后的图片。
 
     图片在抓取阶段已下载到本地，这里只做静态服务，
     因此不再需要 Referer —— 依赖原站的反而是原作者。
@@ -95,9 +93,8 @@ def media(asset_key: str, filename: str) -> FileResponse:
     path = (base / asset_key / filename).resolve()
     if base not in path.parents or not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
-    return FileResponse(
-        path, headers={"Cache-Control": "public, max-age=31536000, immutable"}
-    )
+    # 下载得到的 SVG 被直接打开时也不能以应用源执行脚本。
+    return FileResponse(path, headers={"Content-Security-Policy": "sandbox"})
 
 
 @app.get("/api/health")
@@ -144,15 +141,15 @@ def health() -> dict:
     }
 
 
-# 这两个前缀永远走接口，不能被 SPA 回退吞掉
-API_PREFIXES = {"api", "media"}
+# 这些前缀不能被 SPA 回退吞掉
+NON_SPA_PREFIXES = {"api", "media", "assets"}
 FRONTEND_DIST = settings.dist_dir
 
 
 class _HashedAssets(StaticFiles):
     """Vite 产物文件名带内容哈希 → 可以永久缓存。
 
-    与 index.html 的 `no-cache` 正好组成正确的组合：壳子每次校验，资源一次拿够。
+    命中同一个哈希时可直接复用公开资源。
     """
 
     async def get_response(self, path, scope):
@@ -195,14 +192,14 @@ def mount_frontend() -> None:
         """SPA 回退：命中真实文件就发文件，其余交给 index.html 由 react-router 接管。
 
         `/a/3?block=12&start=..&end=..` 这类深链必须能直接刷新，所以不能在这里 404。
-        但两种请求要显式排除：
+        两类请求要显式排除：
 
-        - `/api`、`/media` 前缀：打错的接口路径若返回 HTML，前端 `res.json()` 会抛
+        - `/api`、`/media`、`/assets` 前缀：打错的路径若返回 HTML，前端 `res.json()` 会抛
           "Unexpected token '<'"，比 404 难查得多。
         - 带扩展名的路径：`favicon.ico`、`robots.txt` 这类确实缺文件时塞一份 HTML
           回去只会让浏览器解析失败，404 更诚实（真存在于 dist 的照发，见上）。
         """
-        if path.split("/", 1)[0] in API_PREFIXES:
+        if path.split("/", 1)[0] in NON_SPA_PREFIXES:
             raise HTTPException(status_code=404, detail="接口不存在")
         target = (FRONTEND_DIST / path).resolve()
         # 子路径校验，防 `../../` 穿出 dist
@@ -210,8 +207,7 @@ def mount_frontend() -> None:
             return FileResponse(target)
         if path and "." in path.rsplit("/", 1)[-1]:
             raise HTTPException(status_code=404, detail="静态资源不存在")
-        # index.html 绝不能缓存，否则换了版本浏览器还在跑旧壳子
-        return FileResponse(FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})
+        return FileResponse(FRONTEND_DIST / "index.html")
 
     logger.info("前端产物已托管：%s", FRONTEND_DIST)
 

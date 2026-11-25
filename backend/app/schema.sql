@@ -290,6 +290,12 @@ CREATE TABLE IF NOT EXISTS article_progress (
   updated_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS auth_lock (
+  id           INTEGER PRIMARY KEY CHECK (id = 1),
+  failures     INTEGER NOT NULL,
+  locked_until INTEGER NOT NULL
+);
+
 -- ---------------------------------------------------------------- 全文检索
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_blocks USING fts5(

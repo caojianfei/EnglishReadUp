@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 
 import { FONT_SIZES, LINE_HEIGHTS, THEMES, WIDTHS, formatDuration } from '../lib/prefs'
 import type { ReadingPrefs, ThemeName } from '../lib/prefs'
+import { LogoutButton } from './AuthGate'
 
 export default function Toolbar({
   prefs,
@@ -105,6 +106,7 @@ export default function Toolbar({
               离线阅读
             </span>
           ) : null}
+          <LogoutButton />
         </div>
       </div>
     </header>

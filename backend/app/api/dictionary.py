@@ -213,9 +213,6 @@ def audio(
         path,
         media_type=MEDIA_TYPES.get(path.suffix.lower(), "audio/mpeg"),
         headers={
-            # 文件按内容哈希命名，同一个词的同一个口音不会变。留一天是因为万一以后
-            # 从有道换成别的源，不至于让浏览器缓存压着旧录音不放。
-            "Cache-Control": "public, max-age=86400",
             "X-Audio-Origin": str(info.get("origin") or ""),
             "X-Audio-Accent": str(info.get("accent") or acc),
         },
