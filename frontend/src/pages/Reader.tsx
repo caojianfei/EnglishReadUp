@@ -13,7 +13,7 @@
  * 4. **解析进度**：SSE 驱动等待状态，完整结果到达后显示可对照原文的阅读步骤。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
@@ -40,6 +40,21 @@ import { useReadingProgress } from '../lib/useReadingProgress'
 
 /** 工具栏遮挡高度：还原位置时把这块减掉，否则目标行被压在工具栏下 */
 const TOOLBAR_OFFSET = 84
+const MOBILE_READER_QUERY = '(width < 768px)'
+
+function subscribeMobileReader(update: () => void) {
+  const query = window.matchMedia(MOBILE_READER_QUERY)
+  query.addEventListener('change', update)
+  return () => query.removeEventListener('change', update)
+}
+
+function isMobileReader() {
+  return window.matchMedia(MOBILE_READER_QUERY).matches
+}
+
+function selectionKey(info: SelectionInfo) {
+  return `${info.blockId}:${info.start}-${info.end}`
+}
 
 /**
  * 「从别处跳过来定位」用的**合成**痕迹 id。
@@ -236,9 +251,13 @@ export default function Reader({
     return () => window.removeEventListener('keydown', onKey)
   }, [zoom])
 
+  const mobile = useSyncExternalStore(subscribeMobileReader, isMobileReader)
+  const [panel, setPanel] = useState<AiRequest | null>(null)
+  const panelOpen = panel !== null
   const progress = useReadingProgress(id, {
     enabled: valid && ready,
     suspended: !restored,
+    positionLocked: mobile && panelOpen && ready,
   })
 
   const blocks = article?.blocks ?? []
@@ -260,9 +279,21 @@ export default function Reader({
   // ================================================================ M3 学习痕迹
 
   const articleRef = useRef<HTMLElement>(null)
+  const panelOpener = useRef<HTMLElement | number | null>(null)
+  const restorePanelFocus = useCallback(() => {
+    const opener = panelOpener.current
+    const article = articleRef.current
+    const target = typeof opener === 'number'
+      ? article?.querySelector<HTMLElement>(`mark[data-hl-id="${opener}"]`)
+      : opener
+    const returnTo = target?.isConnected ? target : article
+    returnTo?.focus({ preventScroll: true })
+  }, [])
 
   /** 划词浮层的当前选区 */
-  const [sel, setSel] = useState<{ info: SelectionInfo; rect: DOMRect } | null>(null)
+  const [sel, setSel] = useState<{ info: SelectionInfo; rect: DOMRect; deferredWords?: SelectionInfo[] } | null>(null)
+  const handledSelection = useRef('')
+  const wordRequest = useRef(0)
   /** 词卡数据（本地词典查出来的）。与选段解析的 aiResp 是两条独立的线 */
   const [entry, setEntry] = useState<WordEntry | null>(null)
   const [wordBusy, setWordBusy] = useState(false)
@@ -273,7 +304,6 @@ export default function Reader({
   const [removed, setRemoved] = useState<Set<number>>(new Set())
 
   /** AI 侧栏 */
-  const [panel, setPanel] = useState<AiRequest | null>(null)
   const [aiResp, setAiResp] = useState<AiResponse | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
   const [aiErr, setAiErr] = useState<string | null>(null)
@@ -366,6 +396,18 @@ export default function Reader({
     next.set(focusHighlight.block_id, [...cur, focusHighlight])
     return next
   }, [highlights, focusHighlight])
+  const displayedHighlights = useMemo(() => {
+    if (!sel?.deferredWords?.length) return highlightsByBlock
+    // Replacing a selected text node would discard the native touch handles.
+    const visible = new Map(highlightsByBlock)
+    for (const { blockId, start, end } of sel.deferredWords) {
+      const inBlock = visible.get(blockId)
+      if (inBlock) visible.set(blockId, inBlock.filter((h) =>
+        h.kind !== 'word' || h.start_offset !== start || h.end_offset !== end,
+      ))
+    }
+    return visible
+  }, [highlightsByBlock, sel?.deferredWords])
   const blockText = useMemo(
     () => new Map(blocks.map((b) => [b.id, b.text ?? ''])),
     [blocks],
@@ -390,7 +432,7 @@ export default function Reader({
    * 把选区落成一条痕迹（幂等）。
    *
    * 划一段句子**不预落痕**：没点【解析】就当没划过 —— 正文里不留高亮、
-   * 清单里不留「待解析」。解析时（或划单词时，见 handleMouseUp）才走这里补一条：
+   * 清单里不留「待解析」。解析时（或划单词时，见 handleSelection）才走这里补一条：
    * `ai_logs.highlight_id` 与清单里的语法点都要靠它指回原文那一句。
    * 落痕失败不阻塞调用方 —— 解释该给还是要给。
    */
@@ -435,6 +477,8 @@ export default function Reader({
    * 在事件派发之后才执行，所以紧接着的拖选照常建立新的选区。
    */
   const closePopover = useCallback(() => {
+    handledSelection.current = ''
+    wordRequest.current += 1
     window.getSelection()?.removeAllRanges()
     setSel(null)
     setEntry(null)
@@ -452,22 +496,18 @@ export default function Reader({
    * 失败只在网络层：本地查询没有超时、限流这些问题。
    */
   const loadWord = useCallback(
-    async (info: SelectionInfo, highlightId: number | null) => {
+    async (info: SelectionInfo, highlightId: number | null, requestId = ++wordRequest.current) => {
+      if (requestId !== wordRequest.current) return
       setWordBusy(true)
       setWordErr(null)
       try {
         const sentence = sentenceAround(info, blockText.get(info.blockId) ?? '')
-        setEntry(
-          await api.word(info.surface, {
-            articleId: id,
-            highlightId,
-            sentence,
-          }),
-        )
+        const result = await api.word(info.surface, { articleId: id, highlightId, sentence })
+        if (requestId === wordRequest.current) setEntry(result)
       } catch (e) {
-        setWordErr(errorText(e))
+        if (requestId === wordRequest.current) setWordErr(errorText(e))
       } finally {
-        setWordBusy(false)
+        if (requestId === wordRequest.current) setWordBusy(false)
       }
     },
     [id, blockText],
@@ -481,7 +521,7 @@ export default function Reader({
    * 划错了直接把浮层关掉就行，不会留下任何东西。
    * 落痕失败不阻塞查词：用户想看的是解释，不是数据库状态。
    */
-  const handleMouseUp = useCallback(async () => {
+  const handleSelection = useCallback(async (touch: boolean) => {
     if (!ready) return
     const info = readSelection({
       getBlockText: (bid) => blockText.get(bid),
@@ -501,11 +541,20 @@ export default function Reader({
     )
     const rect = (el && rectOfOffsets(el, info.start, info.end)) || s.getRangeAt(0).getBoundingClientRect()
     if (rect.width === 0 && rect.height === 0) return
+    const key = selectionKey(info)
+    if (touch && handledSelection.current === key) return
+    handledSelection.current = key
+    const requestId = ++wordRequest.current
 
     // 高亮区间会改变 DOM，选区随之失效 —— 先把位置信息取出来再渲染
-    setSel({ info, rect })
+    const deferWord = touch && info.kind === 'word' && !highlightOf(info)
+    setSel((prev) => {
+      const deferredWords = touch ? prev?.deferredWords : undefined
+      return { info, rect, deferredWords: deferWord ? [...(deferredWords ?? []), info] : deferredWords }
+    })
     setEntry(null)
     setWordErr(null)
+    setWordBusy(info.kind === 'word')
     // 划了新的一段 = 注意力已经转移，别再让上一条痕迹顶着「正在查看」的蓝框
     setActiveLogId(null)
 
@@ -514,8 +563,25 @@ export default function Reader({
     if (info.kind !== 'word') return
 
     const highlightId = await ensureHighlight(info)
-    void loadWord(info, highlightId)
-  }, [ready, blockText, ensureHighlight, loadWord])
+    void loadWord(info, highlightId, requestId)
+  }, [ready, blockText, ensureHighlight, highlightOf, loadWord])
+
+  const handleTouchSelection = useEffectEvent(() => void handleSelection(true))
+  useEffect(() => {
+    if (!mobile || !ready || panelOpen || !window.matchMedia('(any-pointer: coarse)').matches) return
+    let timer = 0
+    const onSelectionChange = () => {
+      window.clearTimeout(timer)
+      const selection = window.getSelection()
+      if (!selection || selection.isCollapsed || !articleRef.current?.contains(selection.anchorNode)) return
+      timer = window.setTimeout(() => handleTouchSelection(), 180)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      window.clearTimeout(timer)
+    }
+  }, [mobile, panelOpen, ready])
 
   /**
    * 点正文里已经划过的**单词** → 重弹词卡。
@@ -643,6 +709,9 @@ export default function Reader({
       const { info } = sel
       const runId = ++aiRunId.current
       const highlightId = await ensureHighlight(info)
+      if (runId !== aiRunId.current) return
+      // The selection button disappears when the panel opens.
+      panelOpener.current = highlightId
       void runAi({
         type: action,
         text: info.surface,
@@ -661,11 +730,13 @@ export default function Reader({
    *   其余   → 打开右侧面板：找得到解析流水就回看，找不到就等用户点【解析】
    */
   const onPickHighlight = useCallback(
-    (h: Highlight) => {
+    (h: Highlight, opener: HTMLElement) => {
       if (h.kind === 'word') {
         openWordCard(h)
         return
       }
+      panelOpener.current = opener
+      if (mobile) closePopover()
       const log = (logQuery.data?.items ?? []).find((l) => l.highlight_id === h.id)
       if (log) {
         showLog(log, h.block_id)
@@ -683,7 +754,7 @@ export default function Reader({
       setAiErr(null)
       setAiBusy(false)
     },
-    [logQuery.data, openWordCard, showLog],
+    [logQuery.data, openWordCard, showLog, mobile, closePopover],
   )
 
   /**
@@ -697,14 +768,16 @@ export default function Reader({
    * 滚动等一帧再量：点击会切换面板内容并触发重渲染，按新布局定位才不会偏。
    */
   const scrollToHighlight = useCallback(
-    (highlightId: number | null) => {
+    (highlightId: number | null, focusTarget = false) => {
       if (highlightId == null) return
       window.requestAnimationFrame(() => {
         const mark = articleRef.current?.querySelector<HTMLElement>(
           `mark[data-hl-id="${highlightId}"]`,
         )
         if (mark) {
-          mark.scrollIntoView({ block: 'center', behavior: 'smooth' })
+          if (focusTarget) mark.focus({ preventScroll: true })
+          const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          mark.scrollIntoView({ block: 'center', behavior: reducedMotion ? 'instant' : 'smooth' })
           return
         }
         const hl = highlights.find((h) => h.id === highlightId)
@@ -721,10 +794,19 @@ export default function Reader({
     (log: AiLog) => {
       const highlight = highlights.find((h) => h.id === log.highlight_id)
       showLog(log, highlight?.block_id ?? null)
-      scrollToHighlight(log.highlight_id)
+      if (!mobile) scrollToHighlight(log.highlight_id)
     },
-    [highlights, showLog, scrollToHighlight],
+    [highlights, showLog, scrollToHighlight, mobile],
   )
+
+  const closePanel = () => {
+    aiRunId.current += 1
+    setPanel(null)
+    setAiResp(null)
+    setAiErr(null)
+    setAiBusy(false)
+    setActiveLogId(null)
+  }
 
   /** 取消标记：本地先撤掉（立刻见效），再删服务端 */
   const removeHighlight = useCallback(
@@ -800,6 +882,7 @@ export default function Reader({
           void hlQuery.refetch()
           refreshSummary()
         }
+        return true
       } catch {
         if (orphan != null) {
           setRemoved((prev) => {
@@ -808,12 +891,15 @@ export default function Reader({
             return next
           })
         }
-        setHint('删除失败，请稍后重试')
-        window.setTimeout(() => setHint(null), 3200)
+        if (!mobile) {
+          setHint('删除失败，请稍后重试')
+          window.setTimeout(() => setHint(null), 3200)
+        }
         void logQuery.refetch()
+        return false
       }
     },
-    [qc, id, activeLogId, logQuery, hlQuery, refreshSummary],
+    [qc, id, activeLogId, logQuery, hlQuery, refreshSummary, mobile],
   )
 
   /**
@@ -832,7 +918,7 @@ export default function Reader({
    * 依赖刻意只取「换了选区」这一组键，不依赖 `sel.rect` —— 否则每次
    * 更新位置都会重跑这个 effect，滚一下就把监听器和 rAF 重建一遍。
    */
-  const selKey = sel ? `${sel.info.blockId}:${sel.info.start}-${sel.info.end}` : ''
+  const selKey = sel ? selectionKey(sel.info) : ''
   useEffect(() => {
     if (!sel || !selKey) return
     const { blockId, start, end } = sel.info
@@ -894,7 +980,7 @@ export default function Reader({
    * 现在三种情形都收掉：
    *   ① 关面板（见下面 AiPanel 的 onClose）；
    *   ② 点了「别处」—— 不在痕迹上、不在面板或浮层里，等价于点空白处取消选中；
-   *   ③ 划了新的一段 —— 注意力已经转移，浮层才是新的焦点（见 handleMouseUp）。
+   *   ③ 划了新的一段 —— 注意力已经转移，浮层才是新的焦点（见 handleSelection）。
    *
    * 点痕迹本身不清：那是「打开这一条」，点了马上会把它设回来，清了反而闪。
    * 深链定位（focusHighlight）那圈也不受影响 —— 它是 URL 带来的「带我去看这里」，
@@ -931,7 +1017,9 @@ export default function Reader({
   }
 
   const logs = logQuery.data?.items ?? []
-  const panelOpen = panel !== null
+  const locateId = panel?.highlightId != null && highlights.some((h) => h.id === panel.highlightId)
+    ? panel.highlightId
+    : null
   /**
    * 正文里那圈蓝框（`mark[data-active='1']`）落在哪一条痕迹上。
    *
@@ -989,7 +1077,12 @@ export default function Reader({
           ) : null}
 
           {article && ready ? (
-            <article className="reader-surface" ref={articleRef} onMouseUp={handleMouseUp}>
+            <article
+              className="reader-surface"
+              ref={articleRef}
+              tabIndex={-1}
+              onMouseUp={() => void handleSelection(mobile && window.matchMedia('(any-pointer: coarse)').matches)}
+            >
               <header className="mb-9">
                 {/*
                  * 标题也是块（M9），挂上 data-block-id 后划词/高亮/深链三条路径
@@ -1007,7 +1100,7 @@ export default function Reader({
                   {titleBlock ? (
                     <TextWithHighlights
                       text={titleBlock.text ?? ''}
-                      highlights={highlightsByBlock.get(titleBlock.id) ?? []}
+                      highlights={displayedHighlights.get(titleBlock.id) ?? []}
                       activeId={activeHighlightId}
                       focusId={focusHighlight?.id ?? null}
                       onPick={onPickHighlight}
@@ -1078,17 +1171,18 @@ export default function Reader({
                   >
                     顶部
                   </button>
-                  {!panelOpen ? (
-                    <button
-                      type="button"
-                      className="er-btn"
-                      onClick={() =>
-                        setPanel({ type: 'explain', text: '', blockId: null, highlightId: null })
-                      }
-                    >
-                      打开 AI 面板
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    className="er-btn"
+                    hidden={panelOpen}
+                    onClick={(event) => {
+                      panelOpener.current = event.currentTarget
+                      closePopover()
+                      setPanel({ type: 'explain', text: '', blockId: null, highlightId: null })
+                    }}
+                  >
+                    打开 AI 面板
+                  </button>
                 </div>
                 <p className="er-muted mt-3 text-[11px]">
                   划中一个词 → 立刻给音标与释义；拖选一段 → 点【解析】看译文与句子拆解。
@@ -1105,7 +1199,7 @@ export default function Reader({
               <BlockRenderer
                 items={items}
                 onZoom={(src, caption) => setZoom({ src, caption })}
-                highlightsByBlock={highlightsByBlock}
+                highlightsByBlock={displayedHighlights}
                 activeHighlightId={activeHighlightId}
                 focusHighlightId={focusHighlight?.id ?? null}
                 onPickHighlight={onPickHighlight}
@@ -1139,16 +1233,13 @@ export default function Reader({
             logs={logs}
             activeLogId={activeLogId}
             width={prefs.panelWidth}
+            mobile={mobile}
             onWidth={(w) => onChange({ panelWidth: w })}
-            onClose={() => {
-              // 关面板要连「正在查看的那条」一起清：面板都没了，
-              // 正文里那圈蓝框就没有了存在的理由
-              aiRunId.current += 1
-              setPanel(null)
-              setAiResp(null)
-              setAiErr(null)
-              setAiBusy(false)
-              setActiveLogId(null)
+            onClose={closePanel}
+            restoreFocus={restorePanelFocus}
+            onLocate={locateId == null ? undefined : () => {
+              closePanel()
+              scrollToHighlight(locateId, true)
             }}
             // 只有【解析】能重试：历史里的 dict 记录已经无处可跑（划词不再经模型），
             // 硬给一个重试按钮等于给用户一条必然失败的路。

@@ -29,9 +29,9 @@ export interface ReadingProgressHandle {
 
 export function useReadingProgress(
   articleId: number | null,
-  opts: { enabled: boolean; suspended: boolean },
+  opts: { enabled: boolean; suspended: boolean; positionLocked: boolean },
 ): ReadingProgressHandle {
-  const { enabled, suspended } = opts
+  const { enabled, suspended, positionLocked } = opts
   const [pct, setPct] = useState(0)
   const [seconds, setSeconds] = useState(0)
 
@@ -66,7 +66,7 @@ export function useReadingProgress(
 
   // 滚动测量（rAF 节流）
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled || positionLocked) return
     let raf = 0
     const onScroll = () => {
       if (raf) return
@@ -83,7 +83,7 @@ export function useReadingProgress(
       window.removeEventListener('scroll', onScroll)
       window.removeEventListener('resize', onScroll)
     }
-  }, [enabled, measure])
+  }, [enabled, measure, positionLocked])
 
   // 活跃计时：只看「页面可见」，不看焦点（很多人一边读一边切窗口）
   useEffect(() => {

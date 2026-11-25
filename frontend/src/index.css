@@ -435,10 +435,116 @@ body {
 
   /* ---- M3：AI 侧栏 ---- */
 
+  .er-ai-dialog {
+    position: sticky;
+    inset: auto;
+    top: 84px;
+    height: calc(100vh - 84px);
+    flex-shrink: 0;
+    max-width: max(300px, calc(100% - 360px));
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+    background: var(--paper);
+    color: var(--ink);
+  }
+
   .er-aside {
     font-family: var(--er-sans);
     background: var(--paper);
     border-left: 1px solid var(--rule);
+  }
+
+  .er-ai-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .er-ai-history {
+    border-top: 1px solid var(--rule);
+  }
+
+  .er-ai-history-list {
+    max-height: 14rem;
+  }
+
+  .er-ai-modal-open {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  .er-ai-modal-open body {
+    position: fixed;
+    inset: var(--er-ai-scroll-top) var(--er-ai-scroll-gutter) auto 0;
+  }
+
+  .er-ai-dialog[data-mobile] {
+    position: fixed;
+    inset: var(--er-ai-viewport-bottom, 100dvh) 0 auto;
+    width: 100%;
+    max-width: none;
+    height: calc(var(--er-ai-viewport-height, 100dvh) * 0.85);
+    transform: translateY(-100%);
+    overflow: hidden;
+    border: 1px solid var(--rule);
+    border-bottom: 0;
+    border-radius: 16px 16px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .er-ai-dialog[data-mobile]::backdrop {
+    background: rgb(0 0 0 / 45%);
+  }
+
+  .er-ai-dialog[data-mobile] .er-panel-resizer {
+    display: none;
+  }
+
+  .er-ai-dialog[data-mobile] .er-ai-content,
+  .er-ai-dialog[data-mobile] .er-ai-history-list {
+    overscroll-behavior: contain;
+  }
+
+  .er-ai-dialog[data-mobile] .er-ai-history {
+    min-height: 0;
+    flex: 1;
+    border-top: 0;
+    padding-top: 0.5rem;
+  }
+
+  .er-ai-dialog[data-mobile] .er-ai-history-list {
+    height: 100%;
+    max-height: none;
+  }
+
+  .er-ai-dialog[data-mobile] .er-del-host {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .er-ai-dialog[data-mobile] .er-log-item {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .er-ai-dialog[data-mobile] .er-log-del {
+    position: static;
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    opacity: 1;
+  }
+
+  .er-ai-dialog[data-mobile] .er-ai-sheet-button,
+  .er-ai-dialog[data-mobile] .er-ai-sheet-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .er-ai-dialog[data-mobile] textarea {
+    font-size: 16px;
   }
 
   /* M9：面板左边缘可拖拽。

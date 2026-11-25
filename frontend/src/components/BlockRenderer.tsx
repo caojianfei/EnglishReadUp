@@ -70,7 +70,7 @@ export function TextWithHighlights({
   activeId?: number | null
   /** 深链定位的那一条（见 Reader 的 focusHighlight）：渲染层给它打 data-focus，闪两下 */
   focusId?: number | null
-  onPick?: (h: Highlight) => void
+  onPick?: (h: Highlight, opener: HTMLElement) => void
 }) {
   if (!text) return null
   if (!highlights.length) return <>{text}</>
@@ -91,6 +91,7 @@ export function TextWithHighlights({
           <mark
             key={i}
             data-hl-id={seg.highlight.id}
+            tabIndex={seg.highlight.id > 0 && seg.highlight.kind !== 'word' ? -1 : undefined}
             // 底色按 kind 分两档：单词一色、短语/句子另一色（见 index.css）。
             // 长句里再划几个词时，「哪个词查过译」只能靠颜色区分。
             data-kind={seg.highlight.kind}
@@ -104,7 +105,7 @@ export function TextWithHighlights({
                 ? undefined
                 : (e) => {
                     e.stopPropagation()
-                    onPick?.(seg.highlight as Highlight)
+                    onPick?.(seg.highlight as Highlight, e.currentTarget)
                   }
             }
           >
@@ -171,7 +172,7 @@ interface TextBlockProps {
   highlights: Highlight[]
   activeId?: number | null
   focusId?: number | null
-  onPick?: (h: Highlight) => void
+  onPick?: (h: Highlight, opener: HTMLElement) => void
 }
 
 function TextBlock({ block, highlights, activeId, focusId, onPick }: TextBlockProps) {
@@ -252,7 +253,7 @@ export default function BlockRenderer({
   activeHighlightId?: number | null
   /** M4：深链定位的那一条，渲染时闪两下（见 Reader 的 focusHighlight） */
   focusHighlightId?: number | null
-  onPickHighlight?: (h: Highlight) => void
+  onPickHighlight?: (h: Highlight, opener: HTMLElement) => void
 }) {
   return (
     <div className="prose-en">

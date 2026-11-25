@@ -143,8 +143,9 @@ export default function SelectionPopover({
     const above = rect.top - GAP
     setPlaceAbove(below < Math.min(h, 320) && above > below)
     const center = rect.left + rect.width / 2
-    const max = window.innerWidth - WIDTH - MARGIN
-    setLeft(Math.max(MARGIN, Math.min(center - WIDTH / 2, max)))
+    const width = el.offsetWidth
+    const max = document.documentElement.clientWidth - width - MARGIN
+    setLeft(Math.max(MARGIN, Math.min(center - width / 2, max)))
     setReady(true)
   }, [rect, entry, loading, error, editing])
 
@@ -182,7 +183,7 @@ export default function SelectionPopover({
         left,
         top,
         bottom,
-        width: WIDTH,
+        width: `min(${WIDTH}px, calc(100% - ${MARGIN * 2}px))`,
         maxHeight: 'min(70vh, 520px)',
         visibility: ready ? 'visible' : 'hidden',
         background: 'var(--paper)',

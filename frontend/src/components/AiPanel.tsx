@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 
 import { PANEL_DEFAULT_W, clampPanelWidth } from '../lib/prefs'
@@ -25,8 +25,11 @@ export default function AiPanel({
   logs,
   activeLogId,
   width,
+  mobile,
   onWidth,
   onClose,
+  restoreFocus,
+  onLocate,
   onRetry,
   onOpenLog,
   onDeleteLog,
@@ -40,15 +43,80 @@ export default function AiPanel({
   activeLogId: number | null
   /** 面板宽度（px），来自阅读偏好 */
   width?: number
+  mobile: boolean
   /** 拖完松手时回调一次，把宽度写回偏好（拖动中不回调，见 startResize） */
   onWidth?: (w: number) => void
   onClose: () => void
+  restoreFocus: () => void
+  onLocate?: () => void
   onRetry: () => void
   onOpenLog: (log: AiLog) => void
-  onDeleteLog: (log: AiLog) => void
+  onDeleteLog: (log: AiLog) => Promise<boolean>
 }) {
   const [elapsed, setElapsed] = useState(0)
   const [copied, setCopied] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [deleteFailed, setDeleteFailed] = useState(false)
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const historyButtonRef = useRef<HTMLButtonElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  const historyId = useId()
+  const showHistory = mobile && historyOpen
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (!mobile) {
+      // Keep the desktop sidebar non-modal without moving focus off the article.
+      dialog.setAttribute('open', '')
+      return () => dialog.removeAttribute('open')
+    }
+
+    const root = document.documentElement
+    const scrollY = window.scrollY
+    const gutter = window.innerWidth - root.clientWidth
+    root.style.setProperty('--er-ai-scroll-top', `${-scrollY}px`)
+    root.style.setProperty('--er-ai-scroll-gutter', `${gutter}px`)
+    root.classList.add('er-ai-modal-open')
+
+    // The keyboard can resize or pan the visual viewport without resizing the page.
+    const viewport = window.visualViewport
+    let previousHeight = viewport?.height ?? 0
+    const updateViewport = () => {
+      if (!viewport) return
+      dialog.style.setProperty('--er-ai-viewport-height', `${viewport.height}px`)
+      dialog.style.setProperty('--er-ai-viewport-bottom', `${viewport.offsetTop + viewport.height}px`)
+      const content = contentRef.current
+      const active = document.activeElement
+      if (viewport.height < previousHeight && content?.contains(active) && active instanceof HTMLTextAreaElement) {
+        const bottom = active.getBoundingClientRect().bottom + 8
+        const visibleBottom = content.getBoundingClientRect().bottom
+        if (bottom > visibleBottom) content.scrollTop += bottom - visibleBottom
+      }
+      previousHeight = viewport.height
+    }
+    updateViewport()
+    viewport?.addEventListener('resize', updateViewport)
+    viewport?.addEventListener('scroll', updateViewport)
+    dialog.showModal()
+    closeRef.current?.focus({ preventScroll: true })
+
+    return () => {
+      viewport?.removeEventListener('resize', updateViewport)
+      viewport?.removeEventListener('scroll', updateViewport)
+      dialog.close()
+      root.classList.remove('er-ai-modal-open')
+      root.style.removeProperty('--er-ai-scroll-top')
+      root.style.removeProperty('--er-ai-scroll-gutter')
+      window.scrollTo({ top: scrollY, behavior: 'instant' })
+      // The opener can be hidden until React finishes removing the panel.
+      queueMicrotask(() => {
+        if (!dialog.matches(':modal')) restoreFocus()
+      })
+    }
+  }, [mobile, restoreFocus])
 
   const baseWidth = clampPanelWidth(width ?? PANEL_DEFAULT_W)
   const [dragW, setDragW] = useState<number | null>(null)
@@ -58,10 +126,17 @@ export default function AiPanel({
 
   // 拖动期间指针会压到正文上，光标得由 body 统一接管，否则一抖一抖
   useEffect(() => {
-    if (!resizing) return
+    if (mobile || !resizing) return
     document.body.classList.add('er-resizing')
     return () => document.body.classList.remove('er-resizing')
-  }, [resizing])
+  }, [mobile, resizing])
+
+  useLayoutEffect(() => {
+    if (!mobile) return
+    dragRef.current = null
+    setDragW(null)
+    setResizing(false)
+  }, [mobile])
 
   /**
    * 拖动中只改**本组件**的宽度，全程不碰偏好。
@@ -71,11 +146,11 @@ export default function AiPanel({
    * 松手时才算落定，一次性交给 `onWidth`。
    */
   const startResize = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!onWidth || e.button !== 0) return
+    if (mobile || !onWidth || e.button !== 0) return
     e.preventDefault()
     // 指针捕获：拖到面板外面、甚至窗口外面，move/up 也照样回到这里
     e.currentTarget.setPointerCapture(e.pointerId)
-    dragRef.current = { x: e.clientX, w: baseWidth }
+    dragRef.current = { x: e.clientX, w: dialogRef.current?.offsetWidth ?? baseWidth }
     setResizing(true)
   }
 
@@ -96,7 +171,7 @@ export default function AiPanel({
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     const next = clampPanelWidth(start.w + (start.x - e.clientX))
-    if (next !== baseWidth) onWidth?.(next)
+    if (next !== start.w) onWidth?.(next)
   }
 
   useEffect(() => {
@@ -112,6 +187,10 @@ export default function AiPanel({
   useEffect(() => {
     setCopied(false)
   }, [response])
+
+  useLayoutEffect(() => {
+    if (mobile && !showHistory && contentRef.current) contentRef.current.scrollTop = 0
+  }, [mobile, showHistory, request])
 
   const type = request?.type ?? 'explain'
   const oldExplain = response?.prompt_type === 'explain' && !hasReading(response.result)
@@ -133,10 +212,24 @@ export default function AiPanel({
   }
 
   return (
-    <aside
-      className="er-aside sticky top-[84px] flex h-[calc(100vh-84px)] shrink-0 flex-col"
-      style={{ width: dragW ?? baseWidth }}
+    <dialog
+      ref={dialogRef}
+      className="er-ai-dialog er-aside"
+      data-mobile={mobile ? '' : undefined}
+      style={{ width: mobile ? undefined : dragW ?? baseWidth }}
+      aria-labelledby={titleId}
       data-testid="ai-panel"
+      onCancel={(event) => {
+        event.preventDefault()
+        onClose()
+      }}
+      onClick={(event) => {
+        if (!mobile || event.target !== event.currentTarget) return
+        const { top, right, bottom, left } = event.currentTarget.getBoundingClientRect()
+        if (event.clientY < top || event.clientY > bottom || event.clientX < left || event.clientX > right) {
+          onClose()
+        }
+      }}
     >
       {/* 左边缘拖拽条：跨在 border-left 上（左右各 4px），整条高度都能抓。
           双击复位 —— 拖窄了想一键还原时，不必再对准那个像素慢慢拉。 */}
@@ -156,11 +249,11 @@ export default function AiPanel({
       />
 
       {/* 头部 */}
-      <div className="flex items-start justify-between gap-2 px-3.5 py-3" style={{ borderBottom: '1px solid var(--rule)' }}>
+      <div className="flex shrink-0 items-start justify-between gap-2 px-3.5 py-3" style={{ borderBottom: '1px solid var(--rule)' }}>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold">{AI_LABEL[type]}</span>
-            {response ? (
+            <span id={titleId} className="text-sm font-semibold">{showHistory ? '本篇解析记录' : AI_LABEL[type]}</span>
+            {response && !showHistory ? (
               <span
                 className="rounded px-1.5 py-0.5 text-[10px]"
                 style={{ background: 'var(--code-bg)', color: 'var(--ink-faint)' }}
@@ -172,24 +265,38 @@ export default function AiPanel({
               </span>
             ) : null}
           </div>
-          {request?.text ? (
+          {!mobile && request?.text ? (
             <p className="mt-1 line-clamp-2 text-[11px] leading-snug" style={{ color: 'var(--ink-faint)' }}>
               {request.text.length > 90 ? `${request.text.slice(0, 90)}…` : request.text}
             </p>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {response ? (
+        <div className="flex flex-wrap items-center justify-end gap-1">
+          {mobile ? (
+            <button
+              ref={historyButtonRef}
+              type="button"
+              className="er-btn er-ai-sheet-button"
+              aria-controls={historyId}
+              aria-expanded={showHistory}
+              onClick={() => setHistoryOpen(!showHistory)}
+            >
+              {showHistory ? '返回解析' : `记录（${logs.length}）`}
+            </button>
+          ) : null}
+          {!mobile && response ? (
             <button type="button" className="er-btn !px-2 !py-1 !text-[11px]" onClick={copy}>
               {copied ? '已复制' : '复制'}
             </button>
           ) : null}
           <button
+            ref={closeRef}
             type="button"
-            className="rounded px-1.5 text-sm leading-6 transition-opacity hover:opacity-60"
+            className="er-ai-sheet-close shrink-0 rounded px-1.5 text-sm leading-6 transition-opacity hover:opacity-60"
             style={{ color: 'var(--ink-faint)' }}
             onClick={onClose}
             title="关闭面板"
+            aria-label="关闭面板"
           >
             ✕
           </button>
@@ -197,7 +304,16 @@ export default function AiPanel({
       </div>
 
       {/* 主体 */}
-      <div className="min-h-0 flex-1 overflow-auto px-3.5 py-3">
+      <div ref={contentRef} hidden={showHistory} className="er-ai-content min-h-0 flex-1 overflow-auto px-3.5 py-3">
+        {mobile && (onLocate || response) ? (
+          <div className="mb-3 flex flex-wrap gap-2">
+            {onLocate ? <button type="button" className="er-btn er-ai-sheet-button" onClick={onLocate}>回到原文</button> : null}
+            {response ? <button type="button" className="er-btn er-ai-sheet-button" onClick={copy}>{copied ? '已复制' : '复制'}</button> : null}
+          </div>
+        ) : null}
+        {mobile && request?.text && (loading || error || !response) ? (
+          <p className="mb-3 text-sm wrap-break-word" style={{ color: 'var(--ink-soft)' }}>{request.text}</p>
+        ) : null}
         {loading ? (
           <div className="flex flex-col py-2" role="status" data-testid="ai-progress" data-state={progress}>
             <div className="flex items-center gap-2">
@@ -275,8 +391,8 @@ export default function AiPanel({
       </div>
 
       {/* 历史痕迹：需求 5「AI 协助过的内容全部可检索」的入口 */}
-      <div style={{ borderTop: '1px solid var(--rule)' }}>
-        <div className="flex items-center justify-between px-3.5 py-2">
+      <div id={historyId} hidden={mobile && !showHistory} className="er-ai-history">
+        <div hidden={mobile} className="flex items-center justify-between px-3.5 py-2">
           <span className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--ink-faint)' }}>
             本篇解析记录
           </span>
@@ -284,7 +400,10 @@ export default function AiPanel({
             {logs.length}
           </span>
         </div>
-        <div className="max-h-56 overflow-auto px-2 pb-2">
+        <div className="er-ai-history-list overflow-auto px-2 pb-2">
+          {mobile && deleteFailed ? (
+            <p role="alert" className="px-1.5 py-2 text-xs">删除失败，请稍后重试</p>
+          ) : null}
           {logs.length === 0 ? (
             <p className="px-1.5 pb-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               还没有记录。
@@ -296,7 +415,13 @@ export default function AiPanel({
                   type="button"
                   className="er-log-item"
                   data-on={log.id === activeLogId ? '1' : undefined}
-                  onClick={() => onOpenLog(log)}
+                  onClick={() => {
+                    if (mobile) {
+                      setHistoryOpen(false)
+                      historyButtonRef.current?.focus({ preventScroll: true })
+                    }
+                    onOpenLog(log)
+                  }}
                 >
                   <span className="mr-1.5 font-medium" style={{ color: 'var(--link)' }}>
                     {AI_LABEL[log.prompt_type] ?? log.prompt_type}
@@ -313,7 +438,13 @@ export default function AiPanel({
                   title="删除这条记录"
                   aria-label="删除这条记录"
                   data-testid="ai-log-delete"
-                  onClick={() => onDeleteLog(log)}
+                  onClick={() => {
+                    if (mobile) historyButtonRef.current?.focus({ preventScroll: true })
+                    setDeleteFailed(false)
+                    void onDeleteLog(log).then((deleted) => {
+                      if (!deleted) setDeleteFailed(true)
+                    })
+                  }}
                 >
                   ✕
                 </button>
@@ -322,6 +453,6 @@ export default function AiPanel({
           )}
         </div>
       </div>
-    </aside>
+    </dialog>
   )
 }
