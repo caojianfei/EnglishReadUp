@@ -180,7 +180,7 @@ export default function SummaryPage() {
                             </span>
                             <AudioButton
                               word={w.phonetic_of || w.lemma}
-                              accent={w.phonetic_uk && !w.phonetic_us ? 'uk' : 'us'}
+                              accent={!w.phonetic_uk && w.phonetic_us ? 'us' : 'uk'}
                               compact
                             />
                           </div>

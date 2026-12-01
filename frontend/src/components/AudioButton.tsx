@@ -75,7 +75,7 @@ export function AudioButton({
   // missing 是**终态**：确认这个口音没有录音，画一个必然 404 的按钮只会让人以为坏了
   if (!url || status === 'missing') return null
 
-  const label = AUDIO_ACCENT_LABEL[accent ?? 'us'] ?? ''
+  const label = AUDIO_ACCENT_LABEL[accent ?? 'other'] ?? ''
 
   const play = () => {
     if (playing) return
@@ -103,7 +103,7 @@ export function AudioButton({
       type="button"
       onClick={play}
       data-testid="play-audio"
-      data-accent={accent || 'us'}
+      data-accent={accent || 'other'}
       data-origin={origin || ''}
       data-url={url}
       className={

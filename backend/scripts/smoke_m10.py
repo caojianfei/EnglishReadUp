@@ -138,6 +138,7 @@ def group_a_contract(c: httpx.Client) -> dict:
         else:
             check(got == want, f"{accent} 音标与 ipa-dict 文件逐字相等", f"{got!r}")
     check(entry.get("phonetic_source") == "ipa", "音标来源标为 ipa", str(entry.get("phonetic_source")))
+    check(entry.get("phonetic") == entry.get("phonetic_uk"), "主音标取英音", str(entry.get("phonetic")))
 
     # 释义必须能在本地库里查到（只比前 12 字，接口会截断长释义）
     rows = ecdict_lookup(["resilient"])
@@ -199,6 +200,7 @@ def group_c_fallback(c: httpx.Client) -> None:
             continue
         uk, us = got.get("phonetic_uk"), got.get("phonetic_us")
         check(bool(uk) != bool(us), f"{word} 只有一侧音标", f"uk={uk!r} us={us!r}")
+        check(got.get("phonetic") == (uk or us), f"{word} 主音标使用可用的一侧")
         check(
             set((got.get("audios") or {})) == {"uk", "us"},
             f"{word} 音标缺一侧但两个喇叭都在（录音与音标是两件事）",
@@ -256,7 +258,8 @@ def group_d_enroll(c: httpx.Client, article_id: int, word: str, sentence: str) -
     hit = next((x for x in items if x["lemma"].lower() == lemma.lower()), None)
     if hit:
         check(set(hit.get("audios") or {}) == {"uk", "us"}, "生词本条目带英美两个槽", str(sorted(hit.get("audios") or {})))
-        check(bool(hit.get("phonetic")), "生词本有主音标（美音优先）", str(hit.get("phonetic")))
+        check(hit.get("phonetic") == (hit.get("phonetic_uk") or hit.get("phonetic_us")),
+              "生词本主音标优先取英音", str(hit.get("phonetic")))
 
 
 def group_e_audio(c: httpx.Client, word: str) -> None:

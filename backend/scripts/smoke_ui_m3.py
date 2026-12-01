@@ -515,7 +515,7 @@ async def main() -> None:
         # Lingua Libre 文件里把口音写在具名参数 `a=Southern England`，旧解析器
         # 只看文件名前缀，判不出就整条丢掉。
         #
-        # 现在发音已经**换源到有道**（美音）并把音频本地化，所以这一节验的是
+        # 现在发音已经换源到有道并把音频本地化，所以这一节验的是
         # 新链路：划词 → 词卡出喇叭 → 喇叭指向本机端点 → 那个端点真吐音频。
         head("[B2] 发音音频（M7：有道源 + 本地化，界面不许出现外链）")
         dblock = dword = doff = None
@@ -532,15 +532,12 @@ async def main() -> None:
             check(bool(r2.get("ok")), f"建立选区 {dword!r}",
                   str(r2.get("why", "")))
             if await wait_for(page, f'{POP} [data-testid="play-audio"]', 30000):
-                acc = await page.get_attribute(
-                    f'{POP} [data-testid="play-audio"]', "data-accent"
-                )
-                url = await page.get_attribute(
-                    f'{POP} [data-testid="play-audio"]', "data-url"
-                ) or ""
+                speaker = page.locator(f'{POP} [data-testid="play-audio"]').first
+                acc = await speaker.get_attribute("data-accent")
+                url = await speaker.get_attribute("data-url") or ""
                 check(
-                    acc == "us",
-                    "documentary 的喇叭出现且标为美式",
+                    acc == "uk",
+                    "documentary 的第一个喇叭为英音",
                     f"data-accent={acc}",
                 )
                 check(
@@ -563,7 +560,7 @@ async def main() -> None:
                 )
             else:
                 pop = await page.text_content(POP) or ""
-                check(False, "documentary 的喇叭出现且标为美式",
+                check(False, "documentary 的第一个喇叭为英音",
                       "没等到 play-audio：" + " ".join(pop.split())[:100])
             # 这次划的痕迹留给下一轮的 api_clear 收拾，不在这里删 ——
             # 删了会把 [C] 的痕迹计数搅乱。

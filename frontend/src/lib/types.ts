@@ -273,7 +273,7 @@ export interface WordEntry {
   /** 原形（划 preserved 时是 preserve） */
   lemma: string
   pos: string
-  /** 主音标：美音优先（生词本/汇总/检索都只显示这一条） */
+  /** 主音标：英音优先，缺英音时用美音 */
   phonetic: string | null
   phonetic_uk: string | null
   phonetic_us: string | null

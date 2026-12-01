@@ -127,7 +127,7 @@ ROW_JS = """
   const rows = [...document.querySelectorAll('[data-testid="vocab-row"]')];
   return rows.map((r) => {
     // 音标行（M12 起英美并排）：每条音标是一个节点，第一个是主音标 ——
-    // 后端 `dictionary.primary_phonetic` 是「美音优先」，接口的 `phonetic`
+    // 后端 `dictionary.primary_phonetic` 是「英音优先」，接口的 `phonetic`
     // 给的就是它，所以显示层的对账拿第一个节点比。
     // 选择器必须同时卡 `data-phonetic`：**喇叭按钮也带 `data-accent`**
     // （那是它要播的口音），只按 data-accent 找会把两个喇叭也算成两条音标。
@@ -285,8 +285,8 @@ async def main() -> None:  # noqa: C901
         ]
         if both:
             thin = [(r["lemma"], r["phoneticAccents"]) for r in both
-                    if sorted(r["phoneticAccents"]) != ["uk", "us"]]
-            check(not thin, "英美两条都渲染出来了", str(thin[:2]))
+                    if r["phoneticAccents"] != ["uk", "us"]]
+            check(not thin, "两条音标按英音、美音排列", str(thin[:2]))
             raw_ok = [r["lemma"] for r in both if not r["phoneticRaw"]]
             check(not raw_ok, "音标节点带词典原文（data-phonetic）", str(raw_ok[:2]))
         else:
@@ -304,9 +304,7 @@ async def main() -> None:  # noqa: C901
         # ---- 发音：能播的都得有喇叭，且指向本机端点 ----
         # M10 起一个词有英美**两个槽**：只要**有一个**不是 missing 就该画喇叭
         # （点哪个下哪个）；两个都 missing 才是真没录音，不画。
-        # ROW_JS 取的是行里第一个喇叭。M12 起音标按「美 → 英」排列、喇叭跟在自己
-        # 那条音标后面，所以第一个多半是美音（两侧相同时仍是 uk 在前）——
-        # 下面的断言只看 url 形态与口音取值，不依赖这个顺序。
+        # ROW_JS 取的是行里第一个喇叭，英音槽可用时应排在前面。
         vslots = {v["lemma"]: (v.get("audios") or {}) for v in api_all["items"]}
         expect_btn = [
             r for r in rows
@@ -316,6 +314,10 @@ async def main() -> None:  # noqa: C901
             )
         ]
         with_audio = [r for r in rows if r["audioUrl"]]
+        wrong_accent = [r["lemma"] for r in with_audio
+                        if (slot := vslots.get(r["lemma"], {}).get("uk"))
+                        and slot.get("status") != "missing" and r["audioAccent"] != "uk"]
+        check(not wrong_accent, "英音喇叭可用时排在前面", str(wrong_accent[:3]))
         check(
             len(with_audio) == len(expect_btn),
             "该有喇叭的条都有，两个口音都没录音的条不画",

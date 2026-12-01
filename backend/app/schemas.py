@@ -232,7 +232,7 @@ class WordEntryOut(BaseModel):
     headword: str = Field(description="词典里的真实拼写（查 beijing 得到 Beijing）")
     lemma: str = Field(description="原形（划 preserved 时是 preserve）")
     pos: str = ""
-    phonetic: str | None = Field(default=None, description="主音标：美音优先（全库唯一口径）")
+    phonetic: str | None = Field(default=None, description="主音标：英音优先，缺英音时用美音")
     phonetic_uk: str | None = None
     phonetic_us: str | None = None
     phonetic_source: str = Field(default="missing", description="ipa|ecdict|missing")

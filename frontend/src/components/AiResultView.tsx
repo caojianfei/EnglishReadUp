@@ -44,7 +44,7 @@ const SOURCE_LABEL: Record<string, string> = {
  *
  * 两个字段的来源是分开的，别混为一谈 ——
  * 音标只认词典（红线 3）；**发音**由后端本地化后从本机吐流，
- * 优先有道美音、拿不到才回退词典录音，前端只看得到 `/api/dict/.../audio`。
+ * 优先从有道取录音、拿不到才回退词典录音，前端只看得到 `/api/dict/.../audio`。
  *
  * 所以「有音标」与「有发音」互不蕴含：专名常有录音却没 IPA 记录，
  * 冷僻词常有 IPA 却没人录过。这里两者独立判断，不互相设卡。
@@ -88,7 +88,8 @@ export function PhoneticLine({
         : null
       : audio
 
-  if (!phonetic) {
+  const primary = phoneticUk || phoneticUs || phonetic
+  if (!primary) {
     // 这里**刻意不挂 `data-testid="phonetic-line"`**。
     // 那个 testid 的语义是「有音标」，验收脚本靠 `wait_for_selector` 等它出现 ——
     // 如果「没音标」也渲染它，等待会立刻命中一个没有 `data-phonetic` 的节点，
@@ -115,13 +116,13 @@ export function PhoneticLine({
   const same = !phoneticUs || !phoneticUk || phoneticUs === phoneticUk
   // 显示走学习词典的写法（ɹ → r），但 data-phonetic 保留词典原文 ——
   // 那是「音标与词典逐字相等」这条断言的锚点，不能被展示口径污染。
-  const shown = displayPhonetic(phonetic)
+  const shown = displayPhonetic(primary)
 
   return (
     <div
       className="flex flex-wrap items-baseline gap-x-3 gap-y-1"
       data-testid="phonetic-line"
-      data-phonetic={phonetic}
+      data-phonetic={primary}
       data-phonetic-shown={shown}
       data-source={source ?? ''}
     >
@@ -133,15 +134,15 @@ export function PhoneticLine({
         <>
           <span className="text-base" style={{ color: C.soft }}>
             <span className="mr-1 text-[0.7em] uppercase" style={{ color: C.faint }}>
-              美
-            </span>
-            {displayPhonetic(phoneticUs)}
-          </span>
-          <span className="text-base" style={{ color: C.soft }}>
-            <span className="mr-1 text-[0.7em] uppercase" style={{ color: C.faint }}>
               英
             </span>
             {displayPhonetic(phoneticUk)}
+          </span>
+          <span className="text-base" style={{ color: C.soft }}>
+            <span className="mr-1 text-[0.7em] uppercase" style={{ color: C.faint }}>
+              美
+            </span>
+            {displayPhonetic(phoneticUs)}
           </span>
         </>
       )}

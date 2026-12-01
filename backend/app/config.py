@@ -131,8 +131,7 @@ class Settings(BaseSettings):
     # 音频**不做预热**：点喇叭才下载（见 services/audio.py）。所以这里的间隔
     # 只影响「连着点好几个词」时的节奏，不再影响划词。
     audio_enabled: bool = True
-    # 默认口音。音标是英美双轨，发音两边都能下；这个值决定「主打哪个」——
-    # 词卡上两个喇叭并列，生词本/复习卡的主音标也按它优先（primary_phonetic 口径）。
+    # 发音接口未指定口音时使用的默认值。
     audio_accent: str = "uk"
     audio_min_interval: float = 3.0      # 相邻两次外向音频请求的最小间隔（秒）
     audio_jitter: float = 1.5            # 叠加的随机抖动上限（秒）：固定节拍更像脚本

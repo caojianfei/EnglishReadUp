@@ -3,8 +3,7 @@
  *
  * 从划词浮层那份 `PhoneticRow` 抽出来的：M12 起生词本卡与复习卡也要显示两条 ——
  * 一个词在词典里本来就常是英美各一条（`sanction` 英 /sˈɑːnkʃən/、美 /ˈsænkʃən/），
- * 只显示主音标（美音优先）会把另一条藏起来：用户点「英」那个喇叭听到的读音，
- * 在卡上根本找不到。三处共用这一份实现，顺带保证口径不会漂移。
+ * 三处共用这一份实现，英音在前，美音在后。
  *
  * 三条口径，与浮层一致：
  *   - **缺哪边就只显示哪边**：ipa-dict 对专名常常只收美音（`Beijing`、`Thailand`），
@@ -113,7 +112,7 @@ export default function AccentPhonetics({
   // 两个数据源对同一个词的标注**常常完全相同**（`ancestry` 的英美音标一字不差）。
   // 那种情况下并排两条一模一样的是噪声 —— 只显示一条，但两个喇叭都留着：
   // 音标相同不代表录音相同，英音美音是两份不同的音频。
-  const sameIpa = uk && us && uk === us ? us : null
+  const sameIpa = uk && uk === us ? uk : null
 
   return (
     <span
@@ -121,14 +120,14 @@ export default function AccentPhonetics({
       data-testid={testId}
       // `data-phonetic` 保留词典原文（归一化只作用于显示），验收脚本拿它逐字比对；
       // 英美两条各自也有锚点，供脚本分别断言。
-      data-phonetic={us ?? uk}
+      data-phonetic={uk || us}
       data-phonetic-uk={uk ?? ''}
       data-phonetic-us={us ?? ''}
       data-source={source ?? ''}
     >
       {sameIpa ? (
         <span className="flex items-center gap-1">
-          <span className="font-serif" style={phoneticStyle} data-accent="us" data-phonetic={sameIpa}>
+          <span className="font-serif" style={phoneticStyle} data-accent="uk" data-phonetic={sameIpa}>
             {displayPhonetic(sameIpa)}
           </span>
           {speaker('uk')}
@@ -136,13 +135,11 @@ export default function AccentPhonetics({
         </span>
       ) : (
         <>
-          {us ? line('us', us, '美') : null}
-          {uk ? line('uk', uk, '英') : null}
           {/* 音标缺了哪一边，喇叭照样给：**录音的有无与音标的有无是两件事** ——
               ipa-dict 对专名常常只收美音（Thailand、Beijing），而有道那边
               英音美音都有。把喇叭跟音标绑死等于白丢一个能播的音。 */}
-          {!us ? speaker('us') : null}
-          {!uk ? speaker('uk') : null}
+          {uk ? line('uk', uk, '英') : speaker('uk')}
+          {us ? line('us', us, '美') : speaker('us')}
         </>
       )}
       {source ? (

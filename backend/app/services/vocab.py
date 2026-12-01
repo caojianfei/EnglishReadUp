@@ -97,7 +97,7 @@ def _row(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
     d = dict(row)
-    # 音标展示口径统一走 dictionary.primary_phonetic（美音优先）
+    # 音标展示口径统一走 dictionary.primary_phonetic。
     d["phonetic"] = dictionary.primary_phonetic(
         d.get("phonetic_uk"), d.get("phonetic_us")
     )
